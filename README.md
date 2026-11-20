@@ -16,7 +16,7 @@ microservice in its own container.
 | folder | | status |
 |---|---|---|
 | [`ingestor/`](ingestor/README.md) | `lp_ingestor.py` + Dockerfile | **containerized.** One live stream per container (RTMP/SRT push, SRT pull, UDP/multicast MPEG-TS, HLS, DASH) -> HLS with fMP4 segments cut on GOP boundaries (or passed through), published to a GCS/S3 bucket or the container's Nginx |
-| [`processor/`](processor/README.md) | `lp_processor.py` + Dockerfile | **containerized.** Follows an HLS variant playlist, scores every segment's frames with UVQ 1.5 on the GPU (TensorRT, 5 frames/s) or CPU (ONNX Runtime, 1 frame/s), and charts them live in a web UI; writes per-segment scores for the monitor |
+| [`processor/`](processor/README.md) | `lp_processor.py` + Dockerfile | **containerized.** Follows an HLS variant playlist, scores every segment's frames with UVQ 1.5 on the GPU (TensorRT, 5 frames/s) or CPU (ONNX Runtime, 1 frame/s), and charts them live in a web UI; **smart recording** saves the stretch of stream around each quality drop from the ingestor's HLS buffer (no re-encoding) and plays it in the browser; writes per-segment scores for the monitor |
 | [`monitor/`](monitor/README.md) | `lp_monitor.py` | rolling statistics, low-quality and stale alerts, reports, Prometheus and DogStatsD export from the processor's scores. *To be containerized* |
 
 ## Quick start (one host)

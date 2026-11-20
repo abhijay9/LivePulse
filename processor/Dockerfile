@@ -27,6 +27,10 @@ RUN if [ "$WITH_TENSORRT" = "1" ]; then pip install --no-cache-dir "tensorrt-cu1
 WORKDIR /app
 COPY . /app
 
+# hls.js for the recording player, served by the processor itself (works offline).
+ARG HLSJS_VERSION=1.5.17
+RUN python -c "import urllib.request as u; u.urlretrieve('https://cdn.jsdelivr.net/npm/hls.js@${HLSJS_VERSION}/dist/hls.min.js', '/app/static/hls.min.js')"
+
 # Google's UVQ model code + checkpoints at the pinned revision, exported once to
 # ONNX (verified against PyTorch UVQ by export_onnx.py). TensorRT engines are
 # GPU-specific, so they are built on first start and cached in the volume.

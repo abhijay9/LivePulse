@@ -61,6 +61,7 @@ class PullBase:
         self.count = 0
         self.inits = {}  # source init URL (+range) -> published name
         self.discontinuity = False
+        self.next_pdt = None  # expected start of the next segment (HLS sources without date-times)
 
     def save(self, data):
         fd, path = tempfile.mkstemp(dir=self.output.tmpdir)
@@ -70,17 +71,18 @@ class PullBase:
 
     def publish_init(self, key, data, ext):
         if key not in self.inits:
-            name = f"init_{len(self.inits) + 1:04d}{ext}"
+            name = f"init_{self.args.run_id}_{len(self.inits) + 1:04d}{ext}"
             self.inits[key] = name
             self.output.add_init(name, self.save(data), move=True)
             if len(self.inits) > 1:
                 self.discontinuity = True  # a new init means new codec parameters
         return self.inits[key]
 
-    def publish_segment(self, data, duration, ext, init_name, discontinuity=False):
+    def publish_segment(self, data, duration, ext, init_name, discontinuity=False, pdt=None):
         self.count += 1
-        name = f"seg_{self.count:08d}{ext}"
-        seg = Segment(name, duration, init=init_name, discontinuity=(discontinuity or self.discontinuity) and self.count > 1)
+        name = f"seg_{self.args.run_id}_{self.count:08d}{ext}"
+        seg = Segment(name, duration, init=init_name, discontinuity=(discontinuity or self.discontinuity) and self.count > 1,
+                      pdt=pdt)
         self.discontinuity = False
         self.output.add_segment(seg, self.save(data), move=True)
         log.info("%s  %.3fs", name, duration)
@@ -130,11 +132,16 @@ class HlsPull(PullBase):
 
     def parse_media_playlist(self, text, base):
         info = {"target": 6.0, "seq": 0, "endlist": "#EXT-X-ENDLIST" in text, "segments": []}
-        duration, disc, init, last_end, byterange = None, False, None, 0, None
+        duration, disc, init, last_end, byterange, pdt = None, False, None, 0, None, None
         seq = None
         for line in text.splitlines():
             line = line.strip()
-            if line.startswith("#EXT-X-TARGETDURATION:"):
+            if line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
+                try:
+                    pdt = iso_datetime(line.split(":", 1)[1])
+                except ValueError:
+                    pdt = None
+            elif line.startswith("#EXT-X-TARGETDURATION:"):
                 info["target"] = float(line.split(":", 1)[1])
             elif line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
                 info["seq"] = int(line.split(":", 1)[1])
@@ -155,10 +162,12 @@ class HlsPull(PullBase):
                 seq = info["seq"] + len(info["segments"])
                 info["segments"].append({
                     "seq": seq, "url": urllib.parse.urljoin(base, line), "duration": duration,
-                    "discontinuity": disc, "init": init, "byterange": byterange,
+                    "discontinuity": disc, "init": init, "byterange": byterange, "pdt": pdt,
                 })
                 if byterange:
                     last_end = byterange[1] + byterange[0]
+                if pdt is not None:
+                    pdt += duration  # the next segment's date-time, unless restated
                 duration, disc, byterange = None, False, None
         return info
 
@@ -189,6 +198,19 @@ class HlsPull(PullBase):
             if new and new[0]["seq"] > last_seq + 1:
                 log.warning("Missed segments %d-%d (fell out of the source window)", last_seq + 1, new[0]["seq"] - 1)
                 new[0]["discontinuity"] = True
+            # Start times when the source has no EXT-X-PROGRAM-DATE-TIME: the newest listed segment
+            # has just ended; chained across reloads while they line up.
+            seen_at = time.time()
+            for i, s in enumerate(new):
+                if s["pdt"] is None:
+                    estimate = seen_at - sum(x["duration"] for x in segments if x["seq"] >= s["seq"])
+                    if (i == 0 and self.next_pdt is not None and not s["discontinuity"]
+                            and abs(estimate - self.next_pdt) < max(2.0, info["target"])):
+                        estimate = self.next_pdt
+                    elif i > 0:
+                        estimate = new[i - 1]["pdt"] + new[i - 1]["duration"]
+                    s["pdt"] = estimate
+                self.next_pdt = s["pdt"] + s["duration"]
             for s in new:
                 if self.stopping.is_set():
                     break
@@ -216,7 +238,7 @@ class HlsPull(PullBase):
             self.discontinuity = True
             return
         self.publish_segment(data, s["duration"], extension(s["url"], ".m4s" if s["init"] else ".ts"),
-                             init_name, s["discontinuity"])
+                             init_name, s["discontinuity"], pdt=s["pdt"])
 
     def fetch_retrying(self, url, byterange=None, attempts=4):
         for i in range(attempts):
@@ -413,7 +435,10 @@ class DashPull(PullBase):
                 if data is None:
                     self.discontinuity = True
                 else:
-                    self.publish_segment(data, d / mpd["timescale"], extension(url, ".m4s"), init_name)
+                    # Exact wall-clock start from the MPD timeline (live MPDs have availabilityStartTime).
+                    pdt = (mpd["ast"] + mpd["period_start"] + (t - mpd["pto"]) / mpd["timescale"]
+                           if mpd["dynamic"] and mpd["ast"] else None)
+                    self.publish_segment(data, d / mpd["timescale"], extension(url, ".m4s"), init_name, pdt=pdt)
                 done = number
             if not mpd["dynamic"] and (not segs or done >= segs[-1][0]):
                 log.info("Static MPD fully ingested")

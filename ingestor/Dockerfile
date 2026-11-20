@@ -15,7 +15,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY lp_ingestor.py continuous.py pull.py hls_output.py ./
+COPY lp_ingestor.py continuous.py pull.py hls_output.py recordings.py api.py ./
 COPY nginx.conf /etc/nginx/conf.d/livepulse.conf
 COPY entrypoint.sh /usr/local/bin/lp-entrypoint
 # Tolerate CRLF checkouts on Windows.

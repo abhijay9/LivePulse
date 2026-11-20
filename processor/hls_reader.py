@@ -105,8 +105,12 @@ def parse_media_playlist(text, base):
 class HlsReader:
     """Yields SegmentFile objects for new segments of a live (or VOD) HLS playlist."""
 
-    def __init__(self, url, workdir=None, live_edge_segments=3):
+    def __init__(self, url, workdir=None, live_edge_segments=3, exit_on_endlist=False, on_state=None):
         self.url = url
+        self.exit_on_endlist = exit_on_endlist
+        self.on_state = on_state  # called with "waiting" / "live" / "ended"
+        self.state = None
+        self._last_warning = 0.0
         self.workdir = workdir or tempfile.mkdtemp(prefix="lp_proc_")
         os.makedirs(self.workdir, exist_ok=True)
         self.live_edge_segments = live_edge_segments
@@ -145,30 +149,70 @@ class HlsReader:
                     return None
                 self.stopping.wait(0.5 * (i + 1))
 
+    def _set_state(self, state):
+        if state != self.state:
+            self.state = state
+            if self.on_state:
+                self.on_state(state)
+
+    def _warn(self, message, *args):
+        """Warns at most once a minute (a stream that's down would otherwise flood the log)."""
+        now = time.time()
+        if now - self._last_warning >= 60:
+            self._last_warning = now
+            log.warning(message + " (retrying; repeats logged once a minute)", *args)
+
     def segments(self):
-        """Generator of SegmentFile; ends when the playlist ends (EXT-X-ENDLIST) or on stop()."""
+        """Generator of SegmentFile.
+
+        Live (default): runs until stop(). An ended playlist (EXT-X-ENDLIST) means the stream
+        stopped: its old segments are not scored, and the reader waits for the stream to come
+        back - a playlist that is no longer ended, or whose media sequence starts over.
+        With exit_on_endlist the generator ends at EXT-X-ENDLIST instead (VOD / tests).
+        """
         while self.media_url is None and not self.stopping.is_set():
             try:
                 self.media_url = self.resolve()
             except (NotYetAvailable, urllib.error.URLError, OSError, ValueError) as e:
-                log.warning("Can't load %s yet: %s", self.url, e)
+                self._set_state("waiting")
+                self._warn("Can't load %s yet: %s", self.url, e)
                 self.stopping.wait(3)
         if self.media_url:
             log.info("Following %s", self.media_url)
         last_seq = None
+        last_url = None  # URL of the segment at last_seq, to recognise a different stream
+        prev_media_seq = None
+        ended = False  # the last playlist we saw had ended
         while not self.stopping.is_set():
             try:
                 text, final_url = http_get(self.media_url)
                 info = parse_media_playlist(text.decode("utf-8", "replace"), final_url)
             except (NotYetAvailable, urllib.error.URLError, OSError, ValueError) as e:
-                log.warning("Playlist reload failed: %s", e)
+                self._set_state("waiting")
+                self._warn("Playlist reload failed: %s", e)
                 self.stopping.wait(2)
                 continue
             seen_at = time.time()
             segs = info["segments"]
+            # A new stream behind the same URL (e.g. the ingestor was restarted): the media sequence
+            # went back, an ended playlist is live again, the playlist went backwards, or the
+            # segment we scored last now has a different URL at its position.
+            if last_seq is not None and prev_media_seq is not None:
+                at_last = next((s for s in segs if s["seq"] == last_seq), None)
+                if (info["seq"] < prev_media_seq or (ended and not info["endlist"])
+                        or (segs and segs[-1]["seq"] < last_seq)
+                        or (at_last is not None and last_url is not None and at_last["url"] != last_url)):
+                    log.info("The stream restarted; following the new one")
+                    last_seq, last_url, self.next_start, ended = None, None, None, False
+            prev_media_seq = info["seq"]
             if last_seq is None:
-                start = 0 if info["endlist"] else max(0, len(segs) - self.live_edge_segments)
-                last_seq = segs[start]["seq"] - 1 if segs else info["seq"] - 1
+                if info["endlist"] and not self.exit_on_endlist:
+                    last_seq = segs[-1]["seq"] if segs else info["seq"] - 1  # don't score an ended stream
+                    last_url = segs[-1]["url"] if segs else None
+                else:
+                    start = 0 if info["endlist"] else max(0, len(segs) - self.live_edge_segments)
+                    last_seq = segs[start]["seq"] - 1 if segs else info["seq"] - 1
+                    last_url = None
             new = [s for s in segs if s["seq"] > last_seq]
             gap = bool(new) and new[0]["seq"] > last_seq + 1
             if gap:
@@ -184,13 +228,23 @@ class HlsReader:
             for i, s in enumerate(new):
                 if self.stopping.is_set():
                     return
-                last_seq = s["seq"]
+                last_seq, last_url = s["seq"], s["url"]
                 seg = self.download(s, seen_at, gap and i == 0)
                 if seg is not None:
                     yield seg
             if info["endlist"] and (not segs or last_seq >= segs[-1]["seq"]):
-                log.info("Playlist ended (EXT-X-ENDLIST)")
-                return
+                if self.exit_on_endlist:
+                    log.info("Playlist ended (EXT-X-ENDLIST)")
+                    return
+                if not ended:
+                    log.info("The stream has ended (EXT-X-ENDLIST); waiting for it to start again")
+                ended = True
+                self._set_state("ended")
+                self.stopping.wait(3)
+                continue
+            ended = False
+            self._last_warning = 0.0
+            self._set_state("live")
             self.stopping.wait(0.5 if new else max(0.5, min(info["target"] / 2, 2.0)))
 
     def download(self, s, seen_at, gap):

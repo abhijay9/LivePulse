@@ -87,6 +87,24 @@ If scoring falls behind (more than `--max_backlog` segments waiting, default
 3), the oldest waiting segments are skipped so the scores stay live; they are
 counted and logged.
 
+**When the stream stops and starts again.** The processor is a long-running
+service for one stream URL; it does not exit when the stream ends.
+
+- Before the stream exists (playlist 404) it keeps retrying; the UI shows
+  *Waiting for stream*.
+- An ended playlist (`#EXT-X-ENDLIST`, written when the ingestor stops) means
+  the stream stopped: the processor scores no further segments - and none of
+  an already-ended playlist it finds at startup - and waits; the UI shows
+  *Stream ended – waiting*.
+- When the stream comes back - the playlist is live again, its media
+  sequence starts over, or the segment last scored is no longer at its
+  position (a restarted ingestor) - it logs *The stream restarted* and
+  follows the new stream from its live edge.
+- Unreachable-playlist warnings are logged at most once a minute.
+
+`--exit_on_endlist` restores "score the ended playlist from the start, then
+exit", for VOD playlists and tests.
+
 Each frame gets a wall-clock time: from `EXT-X-PROGRAM-DATE-TIME` when the
 playlist has it, otherwise estimated from when the segment appeared in the
 playlist (a live segment is listed right after it ends).
@@ -116,9 +134,59 @@ e.g. `/?window=900&scale=fit` for a wall display.
 | `GET /api/state?window=600` | status + recent frames `[id, time, score, segment seq]` and segment summaries (JSON) |
 | `GET /events` | Server-Sent Events stream of new frames, segments and status (resumes with `Last-Event-ID`) |
 | `GET /healthz` | liveness |
+| `GET /player?src=<recording URL>` | recording player page |
+| `POST /api/recording/config` | `{"enabled", "threshold", "wait", "duration"}` -> smart-recording settings |
 
 The browser keeps up to an hour of frames; the processor keeps
 `--history_frames` (default 200,000) in memory.
+
+## Smart recording
+
+When the quality drops, the processor has the ingestor save the stretch of
+stream around it - from the HLS segments already in the ingestor's buffer,
+without re-capturing or re-encoding anything.
+
+- **Trigger.** A frame whose UVQ score is more than **T** % below the
+  *baseline* - the mean score of the preceding 30 s of frames
+  (`--rec_baseline`) - at time **t0**. After a trigger the detector re-arms
+  only once the score is back above that level, so one long dip makes one
+  recording; frames during a dip don't drag the baseline down.
+- **Recording.** At t0 + **M** the processor asks the ingestor
+  (`POST /api/recordings`, see [ingestor](../ingestor/README.md#recordings-smart-recording))
+  for the window **[t0 + M − N, t0 + M]**. The ingestor waits until the
+  segment containing t0 + M is complete, then writes a playlist
+  `index_<start>_<end>.m3u8` next to the live one listing every buffered
+  segment overlapping the window - whole segments, clipped to the buffer's
+  start - and keeps those segments for the recording's lifetime.
+- **Timing.** Frame times are the segments' `EXT-X-PROGRAM-DATE-TIME`,
+  written by the ingestor, so t0 is on the ingestor's clock. A drop is seen
+  roughly one segment plus the scoring time after it happens (about 8 s with
+  6 s segments); with a smaller M the recording is made as soon as the drop
+  is seen.
+- **Limits.** N is bounded by the ingestor's buffer (`--hls_list_size` x
+  segment length, 60 s by default): older parts are no longer there. Only with
+  the ingestor's local webroot (no cloud upload yet).
+
+In the web UI the **Smart recording** section sets T, M and N (and turns
+recording on or off) at runtime, and lists the recordings with their drop,
+recorded window and a *Play* link. On the chart each trigger is a dashed line
+at t0 from the top of the chart to the x axis, with the recording's number as
+a link just under the axis (never on top of the data). The link opens
+`/player` in a new tab: the recording's playback URL (with a Copy button, to
+open it in another player) above an hls.js player that starts it right away
+(muted, as browsers require for autoplay).
+
+The links point to the ingestor's Nginx as the browser reaches it:
+`--public_hls_base` (default: the folder of `--input_url`). With Docker
+Compose the processor reads `http://ingestor-cam1/...`, which only containers
+can resolve, so the compose file sets `--public_hls_base http://localhost:8080/cam1/`;
+use the host's name or IP to open recordings from other machines.
+
+Tested with a stream that blurs 12 s of every minute (UVQ 4.63 -> 2.3): both
+drops triggered (-50 %), and with T=12 %, M=6 s, N=24 s the recordings
+covered [t0 − 18 s, t0 + 6 s] (24.0 s, segment-aligned) and
+[t0 − 22.2 s, t0 + 7.8 s] (30 s: both window edges fell inside segments,
+which are included whole). They play in the player and with ffprobe.
 
 ## Output for the monitor
 
@@ -157,6 +225,14 @@ The browser keeps up to an hour of frames; the processor keeps
 | `--output FILE` | none | JSON-lines per segment, for the monitor |
 | `--history_frames N` | `200000` | frames kept in memory for the UI |
 | `--max_segments N` | `0` | stop after N scored segments (testing) |
+| `--exit_on_endlist` | off | score an ended playlist from the start and exit, instead of waiting for the stream to restart |
+| `--rec_threshold T` | `10` | smart recording: trigger when a frame is T % below the baseline (also set in the UI) |
+| `--rec_wait M` | `10` | record up to M seconds after the drop (also set in the UI) |
+| `--rec_duration N` | `30` | record N seconds, ending at t0 + M (also set in the UI) |
+| `--rec_baseline S` | `30` | baseline = mean score of the preceding S seconds |
+| `--no_recording` | off | start with smart recording off (can be turned on in the UI) |
+| `--ingestor_api_url URL` | `<scheme>://<host of --input_url>/api` | the ingestor's control API |
+| `--public_hls_base URL` | folder of `--input_url` | browser-facing URL of the stream folder, for recording links |
 
 ## The image
 

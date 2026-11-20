@@ -128,7 +128,7 @@ class ContinuousIngest:
             for seq, name, duration in new:
                 last_seq = seq
                 if init_name is None:
-                    init_name = f"init_{self.run_index:04d}.mp4"
+                    init_name = f"init_{self.args.run_id}_{self.run_index:04d}.mp4"
                     self.output.add_init(init_name, os.path.join(stage, "init.mp4"))
                 pending.append((name, duration))
                 if sum(d for _, d in pending) >= self.args.segment_seconds - EPSILON:
@@ -142,7 +142,7 @@ class ContinuousIngest:
 
     def emit(self, stage, gops, init_name, first_of_run):
         self.segments += 1
-        name = f"seg_{self.segments:08d}.m4s"
+        name = f"seg_{self.args.run_id}_{self.segments:08d}.m4s"
         # Built in the output's temp dir: the stage dir is removed when FFmpeg
         # exits, possibly before the upload thread has published this segment.
         joined = os.path.join(self.output.tmpdir, name)

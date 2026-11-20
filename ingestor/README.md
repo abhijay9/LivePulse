@@ -66,9 +66,9 @@ RTP MPEG-TS has no retransmission at all, so prefer host networking for it.
 ```
 <webroot or bucket prefix>/<stream_id>/
     index.m3u8          media playlist (sliding window of --hls_list_size segments)
-    init_0001.mp4       init segment (a new one after each reconnect)
-    seg_00000001.m4s    media segments
-    seg_00000002.m4s
+    init_<run>_0001.mp4      init segment (a new one after each reconnect)
+    seg_<run>_00000001.m4s   media segments; <run> = ingestor start time, e.g. 20261114114407
+    seg_<run>_00000002.m4s
     ...
 ```
 
@@ -89,6 +89,18 @@ RTP MPEG-TS has no retransmission at all, so prefer host networking for it.
   gets the new run's init segment. When the ingestor stops (Ctrl+C or
   `docker stop`), the open segment is finished and the playlist ends with
   `#EXT-X-ENDLIST` (unless `--no_endlist`).
+- Segment and init names carry the ingestor's start time
+  (`seg_20261114114407_00000001.m4s`), so a restarted ingestor never reuses a
+  name - segments are served as immutable, and players or CDNs may still
+  hold the previous run's files. On startup the previous run's playlist is
+  removed (in the webroot its segments too; they survive container
+  restarts), so nobody keeps following an old, ended stream.
+
+- Every segment carries `#EXT-X-PROGRAM-DATE-TIME` - its wall-clock start
+  (from the source's date-times or the DASH timeline when it has them,
+  otherwise the time the segment completed minus its duration, chained from
+  segment to segment). The processor uses it as the time of each scored
+  frame, so both services agree on when things happened.
 
 **Credentials.** GCS uses Application Default Credentials: mount a
 service-account key and set `GOOGLE_APPLICATION_CREDENTIALS`, or use workload
@@ -97,6 +109,51 @@ identity on GKE. S3 uses the standard AWS settings (`AWS_ACCESS_KEY_ID`,
 `AWS_ENDPOINT_URL` points it at an S3-compatible store. Making the objects
 readable by players (public bucket, signed URLs or a CDN in front) is up to
 the bucket configuration.
+
+## Recordings (smart recording)
+
+The ingestor makes **recordings out of its HLS buffer** on request - the
+processor's [smart recording](../processor/README.md#smart-recording) asks
+for one when the UVQ score drops. A recording is only a new playlist in the
+stream folder that lists buffered segments by name; nothing is copied or
+re-encoded:
+
+```
+<webroot>/<stream_id>/index_<start epoch>_<end epoch>.m3u8   e.g. index_1795218428_1795218453.m3u8
+```
+
+```bash
+curl -X POST http://<host>:8080/api/recordings -d '{"start": 1795218428, "end": 1795218452}'
+# {"playlist": "index_1795218428_1795218453.m3u8", "segments": 4, "duration": 24.04,
+#  "start_exact": 1795218428.866, "end_exact": 1795218452.906, "truncated": false, ...}
+```
+
+- The request waits until the segment containing `end` has been published
+  (a recording that ends "now" includes the segment still being written).
+- It lists every segment of the live window that overlaps `[start, end]` -
+  whole segments, so a window edge inside a segment includes that segment -
+  and nothing outside the buffer: if `start` is older than the buffer, the
+  recording starts at the buffer's first segment (`"truncated": true`).
+  Nothing in the buffer overlapping the window -> HTTP 409.
+- The playlist is a VOD playlist (`#EXT-X-ENDLIST`) with the segments'
+  `EXT-X-MAP`, date-times and discontinuities; its name uses the actual
+  (segment-aligned) start and end times.
+- **Segments used by a recording are kept** when they leave the live window
+  (otherwise the recording would break within a minute or two) and deleted
+  with the recording after `--recording_retention` (default 24 h).
+  Recordings and their segments survive ingestor restarts (an index is kept
+  in `.recordings.json`).
+- Only with the local webroot; with `--cloud_upload_url` the API answers 501.
+
+The API listens on `127.0.0.1:8081` inside the container; Nginx forwards
+`/api/` to it, so it is reachable on the same published port as the HLS
+output:
+
+| endpoint | |
+|---|---|
+| `POST /api/recordings` | `{"start": epoch, "end": epoch, "meta": {...}}` -> recording description |
+| `GET /api/recordings` | all recordings |
+| `GET /api/status` | stream, playlist, and the buffer window (`start`, `end`, `seconds`) |
 
 ## Segmenting continuous inputs on GOP boundaries
 
@@ -160,6 +217,8 @@ Both start three segments behind the live edge.
 | `--stall_timeout S` | `15` | reopen an SRT/UDP/RTP input after this many seconds without data (`0` = never) |
 | `--reconnect_delay S` | `3` | wait before reopening a dropped continuous input; negative = exit instead |
 | `--input_args "..."` | none | extra FFmpeg input options; write it as `--input_args="-re"` |
+| `--api_port N` / `--api_host` | `8081` / `127.0.0.1` | control API (recordings); Nginx proxies `/api/` to it. `0` = off |
+| `--recording_retention S` | `86400` | delete recordings, and segments only they use, after this many seconds (`0` = keep) |
 | `--max_segments N` | `0` | stop after publishing N segments (testing) |
 | `--no_endlist` | off | don't end the playlist when stopping |
 | `--ffmpeg_path`, `--log_level` | | |

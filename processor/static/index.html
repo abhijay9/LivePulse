@@ -87,6 +87,23 @@
   th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
   th { color: var(--text-secondary); font-weight: 600; }
   .low { color: var(--critical); font-weight: 600; }
+  /* recording markers: number links in their own row under the x axis, never over the data */
+  .marks { position: absolute; left: 0; right: 0; top: 0; height: 0; pointer-events: none; }
+  .mark { position: absolute; transform: translateX(-50%); font-size: 12px; font-weight: 600; line-height: 16px;
+          padding: 0 4px; border-radius: 4px; pointer-events: auto; white-space: nowrap; }
+  a.mark { color: var(--series-1); text-decoration: underline; }
+  span.mark { color: var(--text-muted); }
+  .rec-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 16px; margin-bottom: 10px; }
+  .rec-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-secondary); }
+  .rec-form input[type=number] { width: 96px; font: inherit; padding: 6px 8px; border-radius: 8px;
+                                 border: 1px solid var(--border); background: var(--page); color: var(--text-primary); }
+  .rec-form .check { flex-direction: row; align-items: center; gap: 6px; font-size: 14px; color: var(--text-primary); padding-bottom: 7px; }
+  .rec-form button { font: inherit; font-weight: 600; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--border);
+                     background: var(--page); color: var(--text-primary); cursor: pointer; }
+  .rec-msg { font-size: 12px; color: var(--text-muted); padding-bottom: 8px; }
+  .rec-msg.err { color: var(--critical); }
+  .explain { color: var(--text-secondary); font-size: 13px; margin: 0 0 10px; }
+  td a { color: var(--series-1); }
 </style>
 </head>
 <body>
@@ -119,9 +136,32 @@
     </div>
     <div class="chart-box" id="box">
       <canvas id="chart" role="img" aria-label="Line chart of UVQ score per frame over time"></canvas>
+      <div class="marks" id="marks"></div>
       <div class="tip" id="tip" hidden></div>
     </div>
     <p class="note" id="note">UVQ scores range from 1 (bad) to 5 (excellent).</p>
+  </section>
+
+  <section class="card table-card" aria-labelledby="rec-title">
+    <div class="toolbar"><h2 id="rec-title">Smart recording</h2></div>
+    <p class="explain">When a frame's UVQ score falls more than <b>T</b>% below the average of the preceding
+      <span id="rec-baseline">30</span> s (time t0), the processor waits <b>M</b> seconds and records the
+      <b>N</b> seconds up to t0 + M from the ingestor's HLS buffer – whole segments, no re-encoding.
+      Each drop is marked on the chart with a dashed line; the number under it opens the recording.</p>
+    <form class="rec-form" id="rec-form">
+      <label class="check"><input type="checkbox" id="rec-enabled"> Enabled</label>
+      <label>T – drop threshold (%)<input type="number" id="rec-t" min="1" max="90" step="0.5" required></label>
+      <label>M – wait (s)<input type="number" id="rec-m" min="0" max="600" step="1" required></label>
+      <label>N – record (s)<input type="number" id="rec-n" min="1" max="3600" step="1" required></label>
+      <button type="submit">Apply</button>
+      <span class="rec-msg" id="rec-msg"></span>
+    </form>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>#</th><th>Drop at (t0)</th><th>Score / baseline</th><th>Recorded window</th><th>Length</th><th>Recording</th></tr></thead>
+        <tbody id="rec-rows"><tr><td colspan="6" class="muted">No recordings yet.</td></tr></tbody>
+      </table>
+    </div>
   </section>
 
   <section class="card table-card">
@@ -185,7 +225,8 @@ function renderText() {
   const c = status.counts || {};
   $("t-count").textContent = c.ok ?? "–";
   $("t-count-sub").textContent = `${c.skipped || 0} skipped · ${c.error || 0} errors · backlog ${status.backlog ?? 0}`;
-  $("note").textContent = `UVQ scores range from 1 (bad) to 5 (excellent). The red line marks the low-quality threshold (${low}).`;
+  $("note").textContent = `UVQ scores range from 1 (bad) to 5 (excellent). The red line marks the low-quality threshold (${low}); dashed lines mark smart-recording triggers.`;
+  renderRecordings();
 
   const rows = $("rows");
   rows.textContent = "";
@@ -205,7 +246,8 @@ const labelFor = (w) => (w >= 3600 ? `${w / 3600} h` : `${w / 60} min`);
 
 // ---------------------------------------------------------------- chart
 const canvas = $("chart"), ctx = canvas.getContext("2d"), box = $("box"), tip = $("tip");
-const pad = {l: 40, r: 16, t: 12, b: 28};
+const pad = {l: 40, r: 16, t: 12, b: 46};   // bottom: recording-link row, then time labels
+const MARK_ROW = 4, TICK_ROW = 24;           // offsets below the x axis
 let geom = null, hoverX = null, drawQueued = false;
 
 function queueDraw() { if (!drawQueued) { drawQueued = true; requestAnimationFrame(draw); } }
@@ -260,7 +302,7 @@ function draw() {
   for (let t = Math.ceil(x0 / step) * step; t <= x1; t += step) {
     const x = Math.round(X(t)) + 0.5;
     ctx.strokeStyle = axis; ctx.beginPath(); ctx.moveTo(x, pad.t + ph); ctx.lineTo(x, pad.t + ph + 4); ctx.stroke();
-    ctx.fillText(fmtTime(t), x, pad.t + ph + 7);
+    ctx.fillText(fmtTime(t), x, pad.t + ph + TICK_ROW);
   }
   // threshold (reference line + label: never color alone)
   const low = status.low_score ?? 3;
@@ -294,12 +336,107 @@ function draw() {
   }
   ctx.restore();
 
+  drawRecordingMarks(x0, x1, X, ph);
+
   if (!frames.length) {
     ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.fillText(status.phase || "Waiting for the first scored segment…", pad.l + pw / 2, pad.t + ph / 2);
+    const waiting = {ended: "The stream has ended – waiting for it to start again…",
+                     waiting: "Waiting for the stream to start…"}[status.stream_state];
+    ctx.fillText(status.phase || waiting || "Waiting for the first scored segment…", pad.l + pw / 2, pad.t + ph / 2);
   }
   drawHover(visible);
 }
+
+// Smart recordings: a dashed line at t0 from the chart top to the x axis, and the recording's
+// number as a link in its own row just under the axis (never on top of data points).
+function playerUrl(r) {
+  const p = new URLSearchParams({src: r.url, n: r.number, stream: status.stream_id || "", t0: r.t0,
+                                 start: r.start, end: r.end});
+  return `player?${p}`;
+}
+function drawRecordingMarks(x0, x1, X, ph) {
+  const marks = $("marks");
+  marks.textContent = "";
+  const recs = (status.recordings || []).filter((r) => r.t0 >= x0 && r.t0 <= x1);
+  if (!recs.length) return;
+  ctx.save();
+  ctx.strokeStyle = css("--text-secondary"); ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
+  for (const r of recs) {
+    const x = Math.round(X(r.t0)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+    let el;
+    if (r.status === "ready") {
+      el = document.createElement("a");
+      el.href = playerUrl(r); el.target = "_blank"; el.rel = "noopener";
+      el.title = `Recording #${r.number}: ${fmtTime(r.start)}–${fmtTime(r.end)} (${r.recorded.toFixed(1)} s) – opens the player`;
+      el.textContent = String(r.number);
+    } else {
+      el = document.createElement("span");
+      el.textContent = `${r.number}…`;
+      el.title = r.status === "failed" ? `Recording #${r.number} failed: ${r.error}`
+                                       : `Recording #${r.number} at ${fmtTime(r.record_at)}`;
+    }
+    el.className = "mark";
+    el.style.left = `${X(r.t0)}px`;
+    el.style.top = `${pad.t + ph + MARK_ROW}px`;
+    marks.appendChild(el);
+  }
+  ctx.restore();
+}
+
+function renderRecordings() {
+  const cfg = status.recording_config;
+  if (cfg && !recFormDirty) {
+    $("rec-enabled").checked = cfg.enabled;
+    $("rec-t").value = cfg.threshold; $("rec-m").value = cfg.wait; $("rec-n").value = cfg.duration;
+    $("rec-baseline").textContent = cfg.baseline_seconds;
+  }
+  const recs = status.recordings || [];
+  const rows = $("rec-rows");
+  rows.textContent = "";
+  if (!recs.length) {
+    const tr = rows.insertRow(); const td = tr.insertCell(); td.colSpan = 6; td.className = "muted";
+    td.textContent = cfg && !cfg.enabled ? "Smart recording is off." : "No recordings yet.";
+    return;
+  }
+  for (const r of recs.slice().reverse().slice(0, 20)) {
+    const tr = rows.insertRow();
+    const cells = [String(r.number), fmtTime(r.t0),
+                   `${r.score.toFixed(2)} / ${r.baseline.toFixed(2)} (−${r.drop_pct}%)`,
+                   r.status === "ready" ? `${fmtTime(r.start)} – ${fmtTime(r.end)}${r.truncated ? " (buffer start)" : ""}` : "–",
+                   r.status === "ready" ? `${r.recorded.toFixed(1)} s` : "–"];
+    for (const v of cells) tr.insertCell().textContent = v;
+    const td = tr.insertCell();
+    if (r.status === "ready") {
+      const a = document.createElement("a");
+      a.href = playerUrl(r); a.target = "_blank"; a.rel = "noopener"; a.textContent = "Play";
+      td.appendChild(a);
+    } else if (r.status === "failed") {
+      td.textContent = `failed: ${r.error}`; td.className = "low";
+    } else {
+      td.textContent = r.status === "recording" ? "saving…" : `at ${fmtTime(r.record_at)}`;
+    }
+  }
+}
+
+let recFormDirty = false;
+for (const id of ["rec-enabled", "rec-t", "rec-m", "rec-n"]) $(id).addEventListener("input", () => (recFormDirty = true));
+$("rec-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = {enabled: $("rec-enabled").checked, threshold: Number($("rec-t").value),
+                wait: Number($("rec-m").value), duration: Number($("rec-n").value)};
+  const msg = $("rec-msg");
+  try {
+    const resp = await fetch("api/recording/config", {method: "POST", headers: {"Content-Type": "application/json"},
+                                                      body: JSON.stringify(body)});
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || resp.statusText);
+    recFormDirty = false;
+    msg.className = "rec-msg"; msg.textContent = data.enabled ? "Applied." : "Applied – recording is off.";
+  } catch (err) {
+    msg.className = "rec-msg err"; msg.textContent = `Not applied: ${err.message}`;
+  }
+});
 
 function drawHover(visible) {
   if (hoverX == null || !visible.length) { tip.hidden = true; return; }
@@ -358,6 +495,12 @@ $("follow").addEventListener("click", () => {
 
 // ---------------------------------------------------------------- data feed
 function setConn(kind, text) { $("conn").className = `pill ${kind}`; $("conn-text").textContent = text; }
+// The processor is connected; show what the stream itself is doing.
+function showStreamState() {
+  if (status.stream_state === "ended") setConn("stale", "Stream ended – waiting");
+  else if (status.stream_state === "waiting") setConn("stale", "Waiting for stream");
+  else setConn("live", "Live");
+}
 
 async function start() {
   try {
@@ -368,14 +511,14 @@ async function start() {
   } catch (e) { setConn("down", "Processor unreachable"); }
   renderText(); queueDraw();
   const es = new EventSource(`events?after=${lastFrameId}&seg_after=${lastSegId}`);
-  es.addEventListener("open", () => setConn("live", "Live"));
+  es.addEventListener("open", showStreamState);
   es.addEventListener("error", () => setConn("down", "Reconnecting…"));
   es.addEventListener("update", (e) => {
     const msg = JSON.parse(e.data);
     if (msg.status) status = msg.status;
     if (msg.frames.length) { addFrames(msg.frames); lastUpdate = Date.now(); }
     if (msg.segments.length) addSegments(msg.segments);
-    setConn("live", "Live");
+    showStreamState();
     renderText(); queueDraw();
   });
   // "Stale" when no new scores arrive for 3 segment lengths.

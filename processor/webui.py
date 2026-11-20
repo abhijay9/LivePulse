@@ -6,6 +6,8 @@ Endpoints:
   GET /events           Server-Sent Events: every scored batch is pushed as soon as it exists
                         (?after=<frame id>&seg_after=<segment id>, or Last-Event-ID to resume)
   GET /healthz          liveness
+  GET /player?src=URL   video player for a smart recording (hls.js)
+  POST /api/recording/config   {"enabled", "threshold", "wait", "duration"} -> smart recording settings
 """
 
 import collections
@@ -13,6 +15,7 @@ import http.server
 import json
 import logging
 import os
+import sys
 import threading
 import time
 import urllib.parse
@@ -72,9 +75,15 @@ class ScoreStore:
             return frames, segments, status, self.status_version
 
 
-def make_server(store, host, port):
+HLSJS_CDN = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"
+
+
+def make_server(store, host, port, recorder=None):
     with open(os.path.join(STATIC, "index.html"), "rb") as f:
         page = f.read()
+    with open(os.path.join(STATIC, "player.html"), "rb") as f:
+        player = f.read()
+    hlsjs_path = os.path.join(STATIC, "hls.min.js")  # bundled in the Docker image
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -93,6 +102,17 @@ def make_server(store, host, port):
             q = urllib.parse.parse_qs(url.query)
             if url.path in ("/", "/index.html"):
                 self.send_body(page, "text/html; charset=utf-8")
+            elif url.path in ("/player", "/player.html"):
+                self.send_body(player, "text/html; charset=utf-8")
+            elif url.path == "/static/hls.min.js":
+                if os.path.exists(hlsjs_path):
+                    with open(hlsjs_path, "rb") as f:
+                        self.send_body(f.read(), "text/javascript")
+                else:  # not bundled (running outside the image): use the CDN copy
+                    self.send_response(302)
+                    self.send_header("Location", HLSJS_CDN)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
             elif url.path == "/healthz":
                 self.send_body(b"ok\n", "text/plain")
             elif url.path == "/api/state":
@@ -102,6 +122,18 @@ def make_server(store, host, port):
                 self.events(q)
             else:
                 self.send_body(b"not found\n", "text/plain", 404)
+
+        def do_POST(self):
+            url = urllib.parse.urlparse(self.path)
+            if url.path != "/api/recording/config" or recorder is None:
+                self.send_body(b'{"error": "not found"}', "application/json", 404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                config = recorder.set_config(json.loads(self.rfile.read(length) or b"{}"))
+                self.send_body(json.dumps(config).encode(), "application/json")
+            except (ValueError, TypeError) as e:
+                self.send_body(json.dumps({"error": str(e)}).encode(), "application/json", 400)
 
         def events(self, q):
             last = self.headers.get("Last-Event-ID", "")
@@ -137,13 +169,20 @@ def make_server(store, host, port):
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer((host, port), Handler)
-    server.daemon_threads = True
-    return server
+    class Server(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):
+            # A browser closing a tab or a live connection is normal; don't print tracebacks for it.
+            if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+                return
+            super().handle_error(request, client_address)
+
+    return Server((host, port), Handler)
 
 
-def serve(store, host, port):
-    server = make_server(store, host, port)
+def serve(store, host, port, recorder=None):
+    server = make_server(store, host, port, recorder)
     threading.Thread(target=server.serve_forever, name="webui", daemon=True).start()
     log.info("Web UI on http://%s:%d/", "localhost" if host in ("0.0.0.0", "") else host, port)
     return server

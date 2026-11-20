@@ -39,9 +39,11 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import api  # noqa: E402
 from continuous import ContinuousIngest  # noqa: E402
 from hls_output import HlsOutput, make_publisher  # noqa: E402
 from pull import DashPull, HlsPull, http_get  # noqa: E402
+from recordings import RecordingManager  # noqa: E402
 
 log = logging.getLogger("ingestor")
 
@@ -90,6 +92,14 @@ def parse_args(argv=None):
                      help="Segments in the live playlist; older ones are deleted (0 = keep all, EVENT playlist)")
     out.add_argument("--staging_dir", default=os.path.join(os.sep, "tmp", "lp_storage"),
                      help="Scratch space for FFmpeg's per-GOP fragments (default /tmp/lp_storage)")
+
+    rec = parser.add_argument_group("smart recording (local webroot only)")
+    rec.add_argument("--api_port", type=int, default=8081,
+                     help="Control API port (POST /api/recordings); Nginx proxies /api/ to it (0 = off; default 8081)")
+    rec.add_argument("--api_host", default="127.0.0.1", help="Control API bind address (default 127.0.0.1)")
+    rec.add_argument("--recording_retention", type=float, default=86400,
+                     help="Delete recordings (and the segments only they use) after this many seconds "
+                          "(0 = keep forever; default 86400 = 24 h)")
 
     misc = parser.add_argument_group("misc")
     misc.add_argument("--max_segments", type=int, default=0, help="Stop after publishing N segments (0 = run forever)")
@@ -178,11 +188,21 @@ def plan_input(args):
 
 def main(argv=None):
     args = parse_args(argv)
+    # Segment/init names carry this run's start time, so a restarted ingestor never reuses a
+    # name - segments are served as immutable, and players or CDNs may have cached the old ones.
+    args.run_id = time.strftime("%Y%m%d%H%M%S")
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%Y-%m-%d %H:%M:%S", stream=sys.stdout)
     kind, spec, description = plan_input(args)
     publisher = make_publisher(args.cloud_upload_url, args.nginx_webroot, args.stream_id)
     output = HlsOutput(publisher, args.playlist_name, args.hls_list_size)
+    recordings = RecordingManager(output, args.recording_retention)
+    recordings.load_existing()  # before the cleanup, so recorded segments survive it
+    output.clear_previous(keep=recordings.pinned_files())
+    housekeeping = threading.Event()
+    threading.Thread(target=recordings.run_expiry, args=(housekeeping,), name="recordings", daemon=True).start()
+    if args.api_port:
+        api.serve(recordings, output, args, args.api_host, args.api_port)
     log.info("Input:  %s", description)
     log.info("Output: %s/%s (%gs segments, %s)", publisher.description.rstrip("/"), args.playlist_name,
              args.segment_seconds, f"window {args.hls_list_size}" if args.hls_list_size else "keep all")

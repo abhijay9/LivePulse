@@ -8,6 +8,7 @@ later, so clients holding an older playlist can still fetch them.
 """
 
 import dataclasses
+import datetime
 import logging
 import os
 import queue
@@ -58,6 +59,18 @@ class LocalPublisher:
             os.remove(os.path.join(self.root, name))
         except FileNotFoundError:
             pass
+
+    def clear(self, playlist_name, keep=frozenset()):
+        """Removes a previous run's output (it survives container restarts), except `keep`."""
+        removed = 0
+        for entry in os.scandir(self.root):
+            if entry.name in keep:
+                continue
+            if entry.is_file() and (entry.name == playlist_name or entry.name.startswith(("seg_", "init_"))
+                                    or entry.name.endswith(".tmp")):
+                os.remove(entry.path)
+                removed += 1
+        return removed
 
 
 class GcsPublisher:
@@ -144,6 +157,31 @@ class Segment:
     init: str = None  # init segment (EXT-X-MAP) this segment needs, if any
     discontinuity: bool = False  # EXT-X-DISCONTINUITY before this segment
     seq: int = 0  # media sequence number, assigned by HlsOutput
+    pdt: float = None  # wall-clock start (epoch s) -> EXT-X-PROGRAM-DATE-TIME; estimated if not given
+
+
+def format_pdt(epoch):
+    return datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).isoformat(
+        timespec="milliseconds").replace("+00:00", "Z")
+
+
+def render_segments(segments, lines, leading_discontinuity=True):
+    """Appends the per-segment lines (discontinuity, map, date-time, duration, URI).
+
+    A live playlist keeps a discontinuity on its first segment (EXT-X-DISCONTINUITY-SEQUENCE
+    counts those tags as they leave the window); a stand-alone recording drops it.
+    """
+    current_init = None
+    for i, seg in enumerate(segments):
+        if seg.discontinuity and (i > 0 or leading_discontinuity):
+            lines.append("#EXT-X-DISCONTINUITY")
+        if seg.init and seg.init != current_init:
+            lines.append(f'#EXT-X-MAP:URI="{seg.init}"')
+            current_init = seg.init
+        if seg.pdt is not None:
+            lines.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_pdt(seg.pdt)}")
+        lines.append(f"#EXTINF:{seg.duration:.6f},")
+        lines.append(seg.name)
 
 
 class MediaPlaylist:
@@ -186,15 +224,7 @@ class MediaPlaylist:
         if not self.list_size:
             lines.append("#EXT-X-PLAYLIST-TYPE:EVENT")
         lines.append("#EXT-X-INDEPENDENT-SEGMENTS")
-        current_init = None
-        for seg in self.segments:
-            if seg.discontinuity:
-                lines.append("#EXT-X-DISCONTINUITY")
-            if seg.init and seg.init != current_init:
-                lines.append(f'#EXT-X-MAP:URI="{seg.init}"')
-                current_init = seg.init
-            lines.append(f"#EXTINF:{seg.duration:.6f},")
-            lines.append(seg.name)
+        render_segments(self.segments, lines)
         if self.ended:
             lines.append("#EXT-X-ENDLIST")
         return "\n".join(lines) + "\n"
@@ -221,17 +251,57 @@ class HlsOutput:
         self.live_inits = {}  # init name -> number of segments (in window or retired) using it
         self.tmpdir = tempfile.mkdtemp(prefix="lp_out_")
         self.tasks = queue.Queue()
+        self.lock = threading.RLock()  # playlist / retired lists are also read by the recordings API
+        self.is_pinned = lambda name: False  # set by RecordingManager: files a recording still uses
+        self._next_pdt = None
         self.worker = threading.Thread(target=self._work, name="hls-output", daemon=True)
         self.worker.start()
         self.published = 0
 
+    def window(self):
+        """Copies of the segments currently listed in the live playlist (all published)."""
+        with self.lock:
+            return [dataclasses.replace(s) for s in self.playlist.segments]
+
+    def buffered_names(self):
+        """Names of every file the live output still needs (window + not-yet-deleted retired)."""
+        with self.lock:
+            names = {s.name for s in self.playlist.segments + self.retired}
+            names |= {s.init for s in self.playlist.segments + self.retired if s.init}
+            return names
+
     # -- called by the ingest side ------------------------------------------
+    def clear_previous(self, keep=()):
+        """Drops the previous run's playlist, so nobody follows a stale (ended) stream.
+
+        Locally the old segments go too - except files in `keep` (used by recordings); in a
+        bucket only the playlist is deleted.
+        """
+        clear = getattr(self.publisher, "clear", None)
+        if clear:
+            removed = clear(self.playlist_name, set(keep))
+            if removed:
+                log.info("Removed %d files of a previous run from %s", removed, self.publisher.description)
+        else:
+            self._retry(f"delete old {self.playlist_name}", self.publisher.delete, self.playlist_name)
+
     def add_init(self, name, src_path, move=False):
         """Queues an init segment. With move=True the source file is taken over."""
         self.tasks.put(("init", name, self._own(src_path, move)))
 
     def add_segment(self, segment, src_path, move=False):
-        """Queues a media segment; the playlist is republished once it is uploaded."""
+        """Queues a media segment; the playlist is republished once it is uploaded.
+
+        Without a given start time (pdt), a segment is taken to have ended just now - it is
+        handed over as soon as it is complete - chained to the previous one when they line up.
+        """
+        if segment.pdt is None:
+            estimate = time.time() - segment.duration
+            if (self._next_pdt is not None and not segment.discontinuity
+                    and abs(estimate - self._next_pdt) < 1.5):
+                estimate = self._next_pdt
+            segment.pdt = estimate
+        self._next_pdt = segment.pdt + segment.duration
         backlog = self.tasks.qsize()
         if backlog and backlog % 10 == 0:
             log.warning("Output is %d tasks behind (%s is slow?)", backlog, self.publisher.description)
@@ -279,9 +349,10 @@ class HlsOutput:
                     self.live_inits.setdefault(item, 0)
                 elif kind == "segment":
                     self._retry(f"upload {item.name}", self.publisher.put, item.name, path, SEGMENT_CACHE)
-                    if item.init:
-                        self.live_inits[item.init] = self.live_inits.get(item.init, 0) + 1
-                    self.retired += self.playlist.add(item)
+                    with self.lock:
+                        if item.init:
+                            self.live_inits[item.init] = self.live_inits.get(item.init, 0) + 1
+                        self.retired += self.playlist.add(item)
                     self._publish_playlist()
                     self.published += 1
                     self._delete_retired()
@@ -298,11 +369,20 @@ class HlsOutput:
                 self.tasks.task_done()
 
     def _delete_retired(self):
-        while len(self.retired) > self.delete_delay:
-            old = self.retired.pop(0)
-            self._retry(f"delete {old.name}", self.publisher.delete, old.name)
-            if old.init:
-                self.live_inits[old.init] -= 1
-                if self.live_inits[old.init] <= 0:
-                    del self.live_inits[old.init]
-                    self._retry(f"delete {old.init}", self.publisher.delete, old.init)
+        """Deletes segments well out of the window - unless a recording still uses them
+        (the RecordingManager deletes those when the recording expires)."""
+        while True:
+            with self.lock:
+                if len(self.retired) <= self.delete_delay:
+                    return
+                old = self.retired.pop(0)
+                drop_init = False
+                if old.init:
+                    self.live_inits[old.init] -= 1
+                    if self.live_inits[old.init] <= 0:
+                        del self.live_inits[old.init]
+                        drop_init = True
+            if not self.is_pinned(old.name):
+                self._retry(f"delete {old.name}", self.publisher.delete, old.name)
+            if drop_init and not self.is_pinned(old.init):
+                self._retry(f"delete {old.init}", self.publisher.delete, old.init)

@@ -20,9 +20,12 @@ services:
   processor-cam1:
     build: ./processor
     image: livepulse-processor
+    # --public_hls_base: how browsers reach the ingestor's stream folder (recording links);
+    # use this host's name or IP instead of localhost to open them from other machines.
     command: >-
       --input_url http://ingestor-cam1/cam1/index.m3u8
       --stream_id cam1 --output /data/cam1_scores.jsonl
+      --public_hls_base http://localhost:8080/cam1/
     ports:
       - "8000:8000"
     volumes:

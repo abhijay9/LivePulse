@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LivePulse · Recording</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f7; --surface-1: #fcfcfb; --text-primary: #0b0b0b; --text-secondary: #52514e;
+    --text-muted: #898781; --border: rgba(11, 11, 11, 0.10); --accent: #2a78d6; --critical: #d03b3b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --page: #0d0d0d; --surface-1: #1a1a19; --text-primary: #f0efec; --text-secondary: #c3c2b7;
+      --border: rgba(255, 255, 255, 0.10); --accent: #3987e5;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface-1: #1a1a19; --text-primary: #f0efec; --text-secondary: #c3c2b7;
+    --border: rgba(255, 255, 255, 0.10); --accent: #3987e5;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--text-primary);
+         font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+  h1 { font-size: 20px; margin: 0 0 4px; font-weight: 600; }
+  .meta { color: var(--text-secondary); font-size: 13px; margin-bottom: 14px; }
+  .url { display: flex; gap: 8px; margin-bottom: 12px; }
+  .url input { flex: 1; min-width: 0; font: 13px ui-monospace, "Cascadia Mono", Consolas, monospace; padding: 8px 10px;
+               border: 1px solid var(--border); border-radius: 8px; background: var(--surface-1); color: var(--text-primary); }
+  .url button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
+                background: var(--surface-1); color: var(--text-primary); cursor: pointer; font-weight: 600; }
+  .player { background: #000; border-radius: 10px; overflow: hidden; aspect-ratio: 16 / 9; max-width: 100%; }
+  video { width: 100%; height: 100%; display: block; background: #000; }
+  .note { color: var(--text-muted); font-size: 12px; margin-top: 8px; }
+  .error { color: var(--critical); font-weight: 600; margin-top: 8px; }
+  label { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1 id="title">Recording</h1>
+  <div class="meta" id="meta">&nbsp;</div>
+  <label for="url">Playback URL (HLS) – open it in any player</label>
+  <div class="url">
+    <input id="url" readonly>
+    <button id="copy" type="button">Copy</button>
+  </div>
+  <div class="player"><video id="video" controls autoplay muted playsinline></video></div>
+  <div class="note">Starts muted so the browser allows autoplay; unmute in the player controls.</div>
+  <div class="error" id="error" hidden></div>
+</div>
+<script src="static/hls.min.js"></script>
+<script>
+"use strict";
+const q = new URLSearchParams(location.search);
+const src = q.get("src") || "";
+const $ = (id) => document.getElementById(id);
+$("url").value = src;
+const n = q.get("n"), stream = q.get("stream");
+const fmt = (t) => new Date(Number(t) * 1000).toLocaleString([], {hour12: false});
+$("title").textContent = `Recording${n ? " #" + n : ""}${stream ? " · " + stream : ""}`;
+document.title = `LivePulse · ${$("title").textContent}`;
+const parts = [];
+if (q.get("t0")) parts.push(`UVQ drop at ${fmt(q.get("t0"))}`);
+if (q.get("start") && q.get("end")) parts.push(`recorded ${fmt(q.get("start"))} – ${new Date(Number(q.get("end")) * 1000).toLocaleTimeString([], {hour12: false})} (${(q.get("end") - q.get("start")).toFixed(1)} s)`);
+$("meta").textContent = parts.join(" · ") || " ";
+
+$("copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText(src); }
+  catch (e) { $("url").select(); document.execCommand("copy"); }   // non-secure (plain http) pages
+  $("copy").textContent = "Copied";
+  setTimeout(() => ($("copy").textContent = "Copy"), 1500);
+});
+
+function fail(msg) { $("error").textContent = msg; $("error").hidden = false; }
+const video = $("video");
+if (!src) fail("No recording URL given.");
+else if (window.Hls && Hls.isSupported()) {
+  const hls = new Hls();
+  hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) fail(`Playback error: ${d.type} / ${d.details} – is ${src} reachable from this browser?`); });
+  hls.loadSource(src);
+  hls.attachMedia(video);
+  hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+} else if (video.canPlayType("application/vnd.apple.mpegurl")) {   // Safari: native HLS
+  video.src = src;
+  video.play().catch(() => {});
+} else {
+  fail("This browser can't play HLS and hls.js didn't load.");
+}
+</script>
+</body>
+</html>
