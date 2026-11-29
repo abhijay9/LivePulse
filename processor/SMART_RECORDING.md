@@ -218,7 +218,10 @@ drop lasts:
    segments, so they survive leaving the live window. They are deleted with
    the recording after `--recording_retention` (24 h) on the ingestor.
 6. The processor marks the recording `ready` with its playback URL
-   (`--public_hls_base` + playlist name), or `failed` with the error.
+   (`--public_hls_base` + playlist name), or `failed` with the error. The
+   web UI rewrites the URL's host for the viewer's browser: from the
+   **Machine hostname or IP** box at the top of the page, or, when that's
+   empty, a `localhost` host becomes the host the page was opened from.
 
 ```mermaid
 stateDiagram-v2

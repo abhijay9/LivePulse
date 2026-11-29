@@ -65,10 +65,12 @@ groups, Azure network security groups):
   incoming port.
 - Restrict the sources: the ingest port to the encoder's IP, and 8000 / 8080
   to the addresses you view from - the web UI has no login.
-- For the *Play* links, set the processor's `--public_hls_base` in
-  `docker-compose.yml` to the VM's external address, e.g.
-  `http://203.0.113.10:8080/cam1/` (the default `localhost` only works in a
-  browser on the VM itself).
+- Recording *Play* links use the address you opened the UVQ chart with
+  (the compose file's `--public_hls_base` says `localhost`, which the page
+  replaces automatically). If the stream is reached under another name or
+  IP, type it into the **Machine hostname or IP** box at the top of the
+  chart page, or set `--public_hls_base` to the VM's external address, e.g.
+  `http://203.0.113.10:8080/cam1/`.
 
 Google Cloud (Compute Engine) - tag the VM and allow the ports for that tag:
 

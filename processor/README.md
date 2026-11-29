@@ -120,7 +120,9 @@ playlist (a live segment is listed right after it ends).
   score, segment), a 1 min / 5 min / 15 min / 1 h window, a **Scale 1-5**
   (absolute, with the `--low_score` threshold line) or **Fit to data** (to
   see small changes) axis, and Follow live;
-- a table of recent segments with their frame count, mean and minimum.
+- a table of recent segments with their frame count, mean and minimum;
+- a **Machine hostname or IP** box for the recordings' playback links (see
+  [Smart recording](#smart-recording)).
 
 Scores are pushed with Server-Sent Events as each inference batch finishes
 (8 frames on the GPU, every frame on the CPU), so the chart moves within
@@ -187,8 +189,17 @@ hls.js player.
 The links point to the ingestor's Nginx as the browser reaches it
 (`--public_hls_base`). With Docker Compose the processor reads
 `http://ingestor-cam1/...`, which only containers can resolve, so the compose
-file sets `--public_hls_base http://localhost:8080/cam1/`; use the host's
-name or IP to open recordings from other machines.
+file sets `--public_hls_base http://localhost:8080/cam1/`. The page fixes
+the host for other machines:
+
+- **Machine hostname or IP** box at the top of the page: a hostname or IP
+  (`203.0.113.10`, `myvm.example.com`), optionally with a port
+  (`myvm:8080`) or scheme (`https://cdn.example.com`), replaces the host of
+  every recording link. It is remembered in that browser, and the effective
+  URL is shown next to it.
+- Empty (the default): a `localhost` / `127.0.0.1` host is replaced with the
+  host the page was opened from - right when the ingestor runs on the same
+  machine as the processor, as with the compose file.
 
 Tested on the CPU (1 fps, so 2 frames per 2 s window) with defaults
 (T = 10 %, M = 10 s, N = 30 s) and a 2-minute SRT test pattern blurred

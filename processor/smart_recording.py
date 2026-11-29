@@ -80,7 +80,8 @@ class SmartRecorder:
         with self.lock:
             self.store.update_status(recording_config=dict(self.config, baseline_seconds=self.baseline_seconds,
                                                                    window_seconds=self.window_seconds),
-                                     recordings=[dict(r) for r in self.recordings[-200:]])
+                                     recordings=[dict(r) for r in self.recordings[-200:]],
+                                     public_hls_base=self.public_base)
 
     # -- detection (scoring thread) -------------------------------------------
     def reset(self):

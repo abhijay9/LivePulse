@@ -104,6 +104,13 @@
   .rec-msg.err { color: var(--critical); }
   .explain { color: var(--text-secondary); font-size: 13px; margin: 0 0 10px; }
   td a { color: var(--series-1); }
+  .hostbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: -6px 0 16px; font-size: 13px; }
+  .hostbar label { color: var(--text-secondary); }
+  .hostbar input { font: inherit; width: 16em; max-width: 100%; padding: 5px 8px; border-radius: 8px;
+                   border: 1px solid var(--border); background: var(--surface-1); color: var(--text-primary); }
+  .hostbar input[aria-invalid="true"] { border-color: var(--critical); }
+  .hostbar .hint { color: var(--text-muted); overflow-wrap: anywhere; }
+  .hostbar .hint.err { color: var(--critical); }
 </style>
 </head>
 <body>
@@ -113,6 +120,13 @@
     <span class="pill" id="conn"><span class="dot"></span><span id="conn-text">Connecting…</span></span>
     <span class="meta" id="meta"></span>
   </header>
+
+  <div class="hostbar">
+    <label for="rec-host">Machine hostname or IP (for recording playback)</label>
+    <input id="rec-host" type="text" spellcheck="false" autocomplete="off" placeholder="automatic"
+           aria-describedby="rec-host-hint">
+    <span class="hint" id="rec-host-hint" aria-live="polite"></span>
+  </div>
 
   <section class="tiles" aria-label="Current quality">
     <div class="tile hero"><div class="label">Latest frame</div><div class="value" id="t-last">–</div><div class="sub" id="t-last-time">&nbsp;</div></div>
@@ -349,8 +363,66 @@ function draw() {
 
 // Smart recordings: a dashed line at t0 from the chart top to the x axis, and the recording's
 // number as a link in its own row just under the axis (never on top of data points).
+// Recording URLs come from the processor's --public_hls_base, which may name a host only the
+// processor's machine understands (e.g. "localhost" with Docker Compose). The host box at the top
+// replaces the host in them (remembered in this browser). Empty = automatic: a loopback host is
+// replaced with the host this page was opened from, which is right when the ingestor runs on the
+// same machine as the processor.
+const HOST_KEY = "livepulse.recordingHost";
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "0.0.0.0", "[::1]"]);
+let hostOverride = "";
+try { hostOverride = localStorage.getItem(HOST_KEY) || ""; } catch (e) { /* storage unavailable */ }
+$("rec-host").value = hostOverride;
+
+function parseHost(text) {  // "" -> {} (automatic); "name", "1.2.3.4", "name:8080", "http://name:8080" -> parts; bad -> null
+  text = text.trim();
+  if (!text) return {};
+  const hasScheme = /^https?:\/\//i.test(text);
+  let u;
+  try { u = new URL(hasScheme ? text : `http://${text}`); } catch (e) { return null; }
+  if (!u.hostname || u.pathname !== "/" || u.search || u.hash || u.username || /\s/.test(text)) return null;
+  return {hostname: u.hostname, port: u.port, protocol: hasScheme ? u.protocol : ""};
+}
+function recordingUrl(url) {
+  if (!url) return url;
+  let u;
+  try { u = new URL(url, location.href); } catch (e) { return url; }
+  const h = parseHost(hostOverride);
+  if (h && h.hostname) {
+    u.hostname = h.hostname;
+    if (h.protocol) { u.protocol = h.protocol; u.port = h.port; }  // "https://name" = that scheme's default port
+    else if (h.port) u.port = h.port;
+  } else if (LOOPBACK.has(u.hostname) && !LOOPBACK.has(location.hostname)) {
+    u.hostname = location.hostname;
+  }
+  return u.href;
+}
+function updateHostHint() {
+  const valid = parseHost(hostOverride) !== null;
+  const hint = $("rec-host-hint");
+  $("rec-host").setAttribute("aria-invalid", String(!valid));
+  if (!valid) {
+    hint.className = "hint err";
+    hint.textContent = "Not a hostname or IP address (e.g. 203.0.113.10, myvm.example.com or myvm:8080)";
+    return;
+  }
+  hint.className = "hint";
+  const base = status.public_hls_base;
+  hint.textContent = base ? `Recordings play from ${recordingUrl(base)}${hostOverride.trim() ? "" : " (automatic)"}` : "";
+}
+$("rec-host").addEventListener("input", (e) => {
+  hostOverride = e.target.value;
+  if (parseHost(hostOverride) !== null) {
+    try {
+      if (hostOverride.trim()) localStorage.setItem(HOST_KEY, hostOverride.trim());
+      else localStorage.removeItem(HOST_KEY);
+    } catch (err) { /* storage unavailable: applies to this page view only */ }
+  }
+  updateHostHint(); renderRecordings(); queueDraw();
+});
+
 function playerUrl(r) {
-  const p = new URLSearchParams({src: r.url, n: r.number, stream: status.stream_id || "", t0: r.t0,
+  const p = new URLSearchParams({src: recordingUrl(r.url), n: r.number, stream: status.stream_id || "", t0: r.t0,
                                  start: r.start, end: r.end});
   return `player?${p}`;
 }
@@ -385,6 +457,7 @@ function drawRecordingMarks(x0, x1, X, ph) {
 }
 
 function renderRecordings() {
+  updateHostHint();
   const cfg = status.recording_config;
   if (cfg && !recFormDirty) {
     $("rec-enabled").checked = cfg.enabled;
