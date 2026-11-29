@@ -25,7 +25,7 @@ microservice in its own container.
 docker compose up -d --build
 # send SRT to srt://<host>:9000
 # UVQ chart:  http://<host>:8000/
-# HLS:        http://<host>:8080/cam1/index.m3u8
+# HLS playback: http://<host>:8080/cam1/index.m3u8
 ```
 
 On a host without an NVIDIA GPU (or without the NVIDIA Container Toolkit),
