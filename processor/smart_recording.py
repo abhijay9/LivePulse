@@ -1,9 +1,17 @@
 """Smart recording: record the HLS buffer around a UVQ quality drop.
 
-Trigger: a frame whose score falls below `baseline x (1 - T/100)`, where the
-baseline is the mean score of the preceding --rec_baseline seconds of frames.
-That frame's time is t0. After that the detector re-arms only once the score
-is back above the threshold, so one long dip makes one recording.
+Trigger: frames are grouped into consecutive, non-overlapping windows of
+--rec_window seconds (2 s). The windows start at each segment's start, so a
+segment's windows are complete - and evaluated - when it is scored; a
+segment that isn't a whole number of windows long gets its last window
+stretched or shortened (6.04 s -> two 2 s windows and one 2.04 s window).
+When a window is complete, its mean score is compared with the baseline - the mean
+score of the frames in the preceding --rec_baseline seconds (30 s). A window
+mean below `baseline x (1 - T/100)` is a drop; t0 is the time of the window's
+first frame. That level is frozen as trigger_level, and the degradation period
+lasts until a window's mean is back at or above it: only then does the
+detector re-arm, so one long dip makes one recording, and windows during a
+dip are kept out of the baseline.
 
 Recording: at wall-clock time t0 + M the ingestor is asked (POST
 /api/recordings) for the window [t0 + M - N, t0 + M]. The ingestor waits until
@@ -19,6 +27,7 @@ writes, so t0 is on the ingestor's clock.
 import collections
 import json
 import logging
+import math
 import threading
 import time
 import urllib.error
@@ -31,14 +40,18 @@ LIMITS = {"threshold": (1.0, 90.0), "wait": (0.0, 600.0), "duration": (1.0, 3600
 
 class SmartRecorder:
     def __init__(self, api_url, public_base, store, enabled=True, threshold=10.0, wait=10.0, duration=30.0,
-                 baseline_seconds=30.0, min_baseline_frames=5):
+                 baseline_seconds=30.0, window_seconds=2.0, min_baseline_frames=5):
         self.api_url = api_url.rstrip("/")
         self.public_base = public_base
         self.store = store
         self.config = {"enabled": enabled, "threshold": threshold, "wait": wait, "duration": duration}
         self.baseline_seconds = baseline_seconds
+        self.window_seconds = window_seconds
         self.min_baseline_frames = min_baseline_frames
         self.history = collections.deque()  # (t, score) within the baseline window
+        self.window = []  # (t, score) of the window being filled
+        self.window_key = None  # identifies that window: (segment start, index in the segment)
+        self.segment = None  # (start, number of windows) of the segment being scored
         self.armed = True
         self.trigger_level = None  # threshold of the last trigger, for re-arming
         self.lock = threading.Lock()
@@ -65,41 +78,65 @@ class SmartRecorder:
 
     def publish(self):
         with self.lock:
-            self.store.update_status(recording_config=dict(self.config, baseline_seconds=self.baseline_seconds),
+            self.store.update_status(recording_config=dict(self.config, baseline_seconds=self.baseline_seconds,
+                                                                   window_seconds=self.window_seconds),
                                      recordings=[dict(r) for r in self.recordings[-200:]])
 
     # -- detection (scoring thread) -------------------------------------------
     def reset(self):
         """A new stream: forget the old baseline."""
         self.history.clear()
+        self.window = []
+        self.window_key = None
         self.armed = True
+
+    def begin_segment(self, start, duration):
+        """The frames that follow belong to a segment starting at `start` (epoch seconds)."""
+        self.end_segment()
+        self.segment = (start, max(1, round(duration / self.window_seconds)))
+
+    def end_segment(self):
+        """The segment is scored: its last window is complete."""
+        if self.window:
+            self._close_window()
 
     def on_frames(self, times, scores):
         for t, s in zip(times, scores):
             self.on_frame(float(t), float(s))
 
     def on_frame(self, t, score):
-        hist = self.history
-        while hist and hist[0][0] < t - self.baseline_seconds:
-            hist.popleft()
-        if hist and t < hist[-1][0]:  # time went backwards (new stream / clock jump)
+        if self.window and t < self.window[-1][0]:  # time went backwards (new stream / clock jump)
             self.reset()
-        cfg = self.config
-        if len(hist) >= self.min_baseline_frames:
+        if self.segment:
+            start, count = self.segment
+            key = (start, min(max(0, math.floor((t - start) / self.window_seconds + 1e-6)), count - 1))
+        else:  # no segment boundaries known: whole multiples of the window length
+            key = (None, math.floor(t / self.window_seconds))
+        if self.window and key != self.window_key:
+            self._close_window()
+        self.window_key = key
+        self.window.append((t, score))
+
+    def _close_window(self):
+        frames, self.window = self.window, []
+        t0 = frames[0][0]
+        mean = sum(s for _, s in frames) / len(frames)
+        hist = self.history
+        while hist and hist[0][0] < t0 - self.baseline_seconds:
+            hist.popleft()
+        if not self.armed:
+            if mean < self.trigger_level:
+                return  # still degraded: keep the dip out of the baseline
+            self.armed = True  # recovered: the next drop can trigger again
+        elif len(hist) >= self.min_baseline_frames:
             baseline = sum(s for _, s in hist) / len(hist)
-            level = baseline * (1 - cfg["threshold"] / 100.0)
-            if self.armed and cfg["enabled"] and score < level:
+            level = baseline * (1 - self.config["threshold"] / 100.0)
+            if self.config["enabled"] and mean < level:
                 self.armed = False
                 self.trigger_level = level
-                self.trigger(t, score, baseline)
-                hist.append((t, score))
+                self.trigger(t0, mean, baseline)
                 return
-        # Re-arm against the level frozen at the trigger, even if the baseline has
-        # since emptied (a dip longer than baseline_seconds adds no frames to it).
-        if not self.armed and score >= self.trigger_level:
-            self.armed = True  # recovered: the next drop can trigger again
-        if self.armed:  # a dip in progress doesn't drag the baseline down
-            hist.append((t, score))
+        hist.extend(frames)
 
     # -- recording ------------------------------------------------------------
     def trigger(self, t0, score, baseline):
@@ -111,8 +148,9 @@ class SmartRecorder:
                    "wait": cfg["wait"], "duration": cfg["duration"], "status": "waiting",
                    "record_at": round(t0 + cfg["wait"], 3)}
             self.recordings.append(rec)
-        log.info("Smart recording #%d: UVQ %.3f is %.1f%% below the %.0fs baseline %.3f; recording at t0+%gs",
-                 number, score, rec["drop_pct"], self.baseline_seconds, baseline, cfg["wait"])
+        log.info("Smart recording #%d: %gs mean UVQ %.3f is %.1f%% below the %.0fs baseline %.3f; "
+                 "recording at t0+%gs", number, self.window_seconds, score, rec["drop_pct"], self.baseline_seconds,
+                 baseline, cfg["wait"])
         self.publish()
         threading.Thread(target=self._record, args=(rec,), name=f"recording-{number}", daemon=True).start()
 

@@ -86,12 +86,16 @@ def parse_args(argv=None):
     rec = parser.add_argument_group("smart recording (changeable at runtime in the web UI)")
     rec.add_argument("--no_recording", action="store_true", help="Start with smart recording off")
     rec.add_argument("--rec_threshold", type=float, default=10.0,
-                     help="T: record when a frame's UVQ score is this many %% below the baseline (default 10)")
+                     help="T: record when the mean UVQ score of a --rec_window window is this many %% below the "
+                          "baseline (default 10)")
     rec.add_argument("--rec_wait", type=float, default=10.0, help="M: seconds after the drop (t0) to record up to")
     rec.add_argument("--rec_duration", type=float, default=30.0,
                      help="N: seconds to record, ending at t0 + M (default 30)")
     rec.add_argument("--rec_baseline", type=float, default=30.0,
                      help="Baseline = mean score of the preceding seconds of frames (default 30)")
+    rec.add_argument("--rec_window", type=float, default=2.0,
+                     help="Length of the consecutive, non-overlapping windows whose mean score is compared with the "
+                          "baseline; a drop starts at a window below it and ends at a window back above it (default 2)")
     rec.add_argument("--ingestor_api_url", default=None,
                      help="Ingestor control API (default: <scheme>://<host of --input_url>/api)")
     rec.add_argument("--public_hls_base", default=None,
@@ -161,6 +165,8 @@ class Processor:
     def score_segment(self, seg):
         started = time.time()
         times, scores = [], []
+        if self.recorder:
+            self.recorder.begin_segment(seg.start, seg.duration)
         try:
             for first, batch in self.scorer.score(seg.path):
                 t = [seg.start + (first + i) / self.scorer.fps for i in range(len(batch))]
@@ -169,6 +175,8 @@ class Processor:
                     self.recorder.on_frames(t, batch)
                 times += t
                 scores += batch.tolist()
+            if self.recorder:
+                self.recorder.end_segment()  # its last window is complete: evaluate it now
         except Exception as e:
             log.warning("%s: scoring failed: %s", seg.name, e)
             self.counts["error"] += 1
@@ -242,7 +250,7 @@ def main(argv=None):
                         phase="Loading the UVQ model (a TensorRT engine is built on first start on a GPU)")
     recorder = SmartRecorder(args.ingestor_api_url, args.public_hls_base, store, enabled=not args.no_recording,
                              threshold=args.rec_threshold, wait=args.rec_wait, duration=args.rec_duration,
-                             baseline_seconds=args.rec_baseline)
+                             baseline_seconds=args.rec_baseline, window_seconds=args.rec_window)
     if args.http_port:
         serve(store, args.http_host, args.http_port, recorder)
     scorer = Scorer(args.device, args.onnx, args.engine, args.engine_cache_dir, args.fps, args.threads,

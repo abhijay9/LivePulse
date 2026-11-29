@@ -144,8 +144,8 @@
 
   <section class="card table-card" aria-labelledby="rec-title">
     <div class="toolbar"><h2 id="rec-title">Smart recording</h2></div>
-    <p class="explain">When a frame's UVQ score falls more than <b>T</b>% below the average of the preceding
-      <span id="rec-baseline">30</span> s (time t0), the processor waits <b>M</b> seconds and records the
+    <p class="explain">When the average UVQ score over <span id="rec-window">2</span> s falls more than <b>T</b>%
+      below the average of the preceding <span id="rec-baseline">30</span> s (time t0), the processor waits <b>M</b> seconds and records the
       <b>N</b> seconds up to t0 + M from the ingestor's HLS buffer – whole segments, no re-encoding.
       Each drop is marked on the chart with a dashed line; the number under it opens the recording.</p>
     <form class="rec-form" id="rec-form">
@@ -390,6 +390,7 @@ function renderRecordings() {
     $("rec-enabled").checked = cfg.enabled;
     $("rec-t").value = cfg.threshold; $("rec-m").value = cfg.wait; $("rec-n").value = cfg.duration;
     $("rec-baseline").textContent = cfg.baseline_seconds;
+    $("rec-window").textContent = cfg.window_seconds;
   }
   const recs = status.recordings || [];
   const rows = $("rec-rows");

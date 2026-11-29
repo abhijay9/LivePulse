@@ -142,51 +142,62 @@ The browser keeps up to an hour of frames; the processor keeps
 
 ## Smart recording
 
-When the quality drops, the processor has the ingestor save the stretch of
-stream around it - from the HLS segments already in the ingestor's buffer,
-without re-capturing or re-encoding anything.
+When the quality drops, the processor has the ingestor save a fixed stretch
+of the stream around the start of the drop - from the HLS segments already
+in the ingestor's buffer, without re-capturing or re-encoding anything.
+**[SMART_RECORDING.md](SMART_RECORDING.md) describes the algorithm in
+detail, with diagrams.** In short:
 
-- **Trigger.** A frame whose UVQ score is more than **T** % below the
-  *baseline* - the mean score of the preceding 30 s of frames
-  (`--rec_baseline`) - at time **t0**. After a trigger the detector re-arms
-  only once the score is back above that level, so one long dip makes one
-  recording; frames during a dip don't drag the baseline down.
+- **Detection.** Frame scores (still every frame at `--fps`) are averaged
+  over consecutive 2 s windows (`--rec_window`) that start at each segment's
+  start. A window whose mean is more than **T** % below the *baseline* - the
+  mean score of the preceding 30 s (`--rec_baseline`) - is a drop at **t0**,
+  the window's first frame.
+- **End of the drop.** That level is frozen; the drop ends at the first
+  window whose mean is back at or above it, and only then can the next drop
+  trigger, so one long drop makes one recording. Windows during a drop are
+  kept out of the baseline.
 - **Recording.** At t0 + **M** the processor asks the ingestor
   (`POST /api/recordings`, see [ingestor](../ingestor/README.md#recordings-smart-recording))
-  for the window **[t0 + M − N, t0 + M]**. The ingestor waits until the
-  segment containing t0 + M is complete, then writes a playlist
-  `index_<start>_<end>.m3u8` next to the live one listing every buffered
-  segment overlapping the window - whole segments, clipped to the buffer's
-  start - and keeps those segments for the recording's lifetime.
-- **Timing.** Frame times are the segments' `EXT-X-PROGRAM-DATE-TIME`,
-  written by the ingestor, so t0 is on the ingestor's clock. A drop is seen
-  roughly one segment plus the scoring time after it happens (about 8 s with
-  6 s segments); with a smaller M the recording is made as soon as the drop
-  is seen.
-- **Limits.** N is bounded by the ingestor's buffer (`--hls_list_size` x
-  segment length, 60 s by default): older parts are no longer there. Only with
-  the ingestor's local webroot (no cloud upload yet).
+  for **[t0 + M − N, t0 + M]** - N − M seconds before the drop and M after
+  it. The ingestor lists the buffered segments overlapping that window
+  (whole segments) in a VOD playlist `index_<start>_<end>.m3u8` next to the
+  live one and keeps them for the recording's lifetime. N is limited by the
+  ingestor's buffer (60 s by default), and recordings need the ingestor's
+  local webroot (no cloud upload yet).
+
+| option | default | |
+|---|---|---|
+| `--rec_threshold T` | `10` | a window mean more than T % below the baseline is a drop (also set in the UI, 1-90) |
+| `--rec_wait M` | `10` | record up to M seconds after t0 (also set in the UI, 0-600) |
+| `--rec_duration N` | `30` | record N seconds, ending at t0 + M (also set in the UI, 1-3600) |
+| `--rec_window S` | `2` | length of the consecutive windows whose mean is compared with the baseline (drop start and end) |
+| `--rec_baseline S` | `30` | baseline = mean score of the frames in the preceding S seconds |
+| `--no_recording` | off | start with smart recording off (can be turned on in the UI) |
+| `--ingestor_api_url URL` | `<scheme>://<host of --input_url>/api` | the ingestor's control API |
+| `--public_hls_base URL` | folder of `--input_url` | browser-facing URL of the stream folder, for recording links |
 
 In the web UI the **Smart recording** section sets T, M and N (and turns
 recording on or off) at runtime, and lists the recordings with their drop,
-recorded window and a *Play* link. On the chart each trigger is a dashed line
-at t0 from the top of the chart to the x axis, with the recording's number as
-a link just under the axis (never on top of the data). The link opens
-`/player` in a new tab: the recording's playback URL (with a Copy button, to
-open it in another player) above an hls.js player that starts it right away
-(muted, as browsers require for autoplay).
+recorded window and a *Play* link. On the chart each drop is a dashed line
+at t0 with the recording's number as a link under the axis; it opens
+`/player`, which shows the recording's URL (with a Copy button) above an
+hls.js player.
 
-The links point to the ingestor's Nginx as the browser reaches it:
-`--public_hls_base` (default: the folder of `--input_url`). With Docker
-Compose the processor reads `http://ingestor-cam1/...`, which only containers
-can resolve, so the compose file sets `--public_hls_base http://localhost:8080/cam1/`;
-use the host's name or IP to open recordings from other machines.
+The links point to the ingestor's Nginx as the browser reaches it
+(`--public_hls_base`). With Docker Compose the processor reads
+`http://ingestor-cam1/...`, which only containers can resolve, so the compose
+file sets `--public_hls_base http://localhost:8080/cam1/`; use the host's
+name or IP to open recordings from other machines.
 
-Tested with a stream that blurs 12 s of every minute (UVQ 4.63 -> 2.3): both
-drops triggered (-50 %), and with T=12 %, M=6 s, N=24 s the recordings
-covered [t0 − 18 s, t0 + 6 s] (24.0 s, segment-aligned) and
-[t0 − 22.2 s, t0 + 7.8 s] (30 s: both window edges fell inside segments,
-which are included whole). They play in the player and with ffprobe.
+Tested on the CPU (1 fps, so 2 frames per 2 s window) with defaults
+(T = 10 %, M = 10 s, N = 30 s) and a 2-minute SRT test pattern blurred
+from 40-55 s and 85-95 s (UVQ about 3.0 -> 2.3): each blur gave exactly one
+drop - window means 10.7 % and 17.6 % below the baseline (the first window
+caught the blur's start in one of its two frames) - at t0 = 40 s and 86 s.
+The recordings covered [t0 − 22 s, t0 + 14 s] (36 s: both window edges fell
+inside segments, which are included whole) and [t0 − 20 s, t0 + 10 s]
+(30 s), and play over HTTP from the ingestor.
 
 ## Output for the monitor
 
@@ -226,10 +237,11 @@ which are included whole). They play in the player and with ffprobe.
 | `--history_frames N` | `200000` | frames kept in memory for the UI |
 | `--max_segments N` | `0` | stop after N scored segments (testing) |
 | `--exit_on_endlist` | off | score an ended playlist from the start and exit, instead of waiting for the stream to restart |
-| `--rec_threshold T` | `10` | smart recording: trigger when a frame is T % below the baseline (also set in the UI) |
+| `--rec_threshold T` | `10` | smart recording: trigger when a window's mean score is T % below the baseline (also set in the UI) |
 | `--rec_wait M` | `10` | record up to M seconds after the drop (also set in the UI) |
 | `--rec_duration N` | `30` | record N seconds, ending at t0 + M (also set in the UI) |
 | `--rec_baseline S` | `30` | baseline = mean score of the preceding S seconds |
+| `--rec_window S` | `2` | length of the consecutive windows whose mean is compared with the baseline (drop start and end) |
 | `--no_recording` | off | start with smart recording off (can be turned on in the UI) |
 | `--ingestor_api_url URL` | `<scheme>://<host of --input_url>/api` | the ingestor's control API |
 | `--public_hls_base URL` | folder of `--input_url` | browser-facing URL of the stream folder, for recording links |
