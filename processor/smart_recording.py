@@ -94,8 +94,10 @@ class SmartRecorder:
                 self.trigger(t, score, baseline)
                 hist.append((t, score))
                 return
-            if not self.armed and score >= (self.trigger_level or level):
-                self.armed = True  # recovered: the next drop can trigger again
+        # Re-arm against the level frozen at the trigger, even if the baseline has
+        # since emptied (a dip longer than baseline_seconds adds no frames to it).
+        if not self.armed and score >= self.trigger_level:
+            self.armed = True  # recovered: the next drop can trigger again
         if self.armed:  # a dip in progress doesn't drag the baseline down
             hist.append((t, score))
 
