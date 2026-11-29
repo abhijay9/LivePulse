@@ -122,7 +122,7 @@
   </header>
 
   <div class="hostbar">
-    <label for="rec-host">Machine hostname or IP (for recording playback)</label>
+    <label for="rec-host">Machine hostname or IP (for the stream and recording URLs)</label>
     <input id="rec-host" type="text" spellcheck="false" autocomplete="off" placeholder="automatic"
            aria-describedby="rec-host-hint">
     <span class="hint" id="rec-host-hint" aria-live="polite"></span>
@@ -219,8 +219,10 @@ function addSegments(list) {
 function renderText() {
   const low = status.low_score ?? 3;
   if (status.stream_id) { $("title").textContent = `LivePulse · ${status.stream_id}`; document.title = `UVQ · ${status.stream_id}`; }
-  if (status.phase) $("meta").textContent = `${status.phase} · ${status.input_url || ""}`;
-  else if (status.backend) $("meta").textContent = `${status.backend} · ${status.fps} frame${status.fps == 1 ? "" : "s"}/s · ${status.input_url}`;
+  const meta = $("meta"), url = streamUrl();
+  if (status.phase) meta.textContent = `${status.phase} · ${url}`;
+  else if (status.backend) meta.textContent = `${status.backend} · ${status.fps} frame${status.fps == 1 ? "" : "s"}/s · ${url}`;
+  meta.title = status.input_url && url !== status.input_url ? `The processor reads ${status.input_url}` : "";
   const last = frames[frames.length - 1];
   $("t-last").textContent = fmtScore(last?.s);
   $("t-last").className = "value" + (last && last.s < low ? " low" : "");
@@ -408,7 +410,7 @@ function updateHostHint() {
   }
   hint.className = "hint";
   const base = status.public_hls_base;
-  hint.textContent = base ? `Recordings play from ${recordingUrl(base)}${hostOverride.trim() ? "" : " (automatic)"}` : "";
+  hint.textContent = base ? `Stream and recordings play from ${recordingUrl(base)}${hostOverride.trim() ? "" : " (automatic)"}` : "";
 }
 $("rec-host").addEventListener("input", (e) => {
   hostOverride = e.target.value;
@@ -418,8 +420,20 @@ $("rec-host").addEventListener("input", (e) => {
       else localStorage.removeItem(HOST_KEY);
     } catch (err) { /* storage unavailable: applies to this page view only */ }
   }
-  updateHostHint(); renderRecordings(); queueDraw();
+  updateHostHint(); renderText(); queueDraw();  // renderText also re-renders the recordings
 });
+
+// The stream's playlist as a browser reaches it: --public_hls_base + the playlist name of the
+// processor's --input_url (which may use a name only containers resolve, e.g. http://ingestor-cam1/),
+// with the host from the box above.
+function streamUrl() {
+  const input = status.input_url || "";
+  if (!status.public_hls_base) return input;
+  try {
+    const name = new URL(input).pathname.split("/").pop();
+    return recordingUrl(new URL(name, status.public_hls_base).href);
+  } catch (e) { return input; }
+}
 
 function playerUrl(r) {
   const p = new URLSearchParams({src: recordingUrl(r.url), n: r.number, stream: status.stream_id || "", t0: r.t0,

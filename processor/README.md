@@ -121,8 +121,11 @@ playlist (a live segment is listed right after it ends).
   (absolute, with the `--low_score` threshold line) or **Fit to data** (to
   see small changes) axis, and Follow live;
 - a table of recent segments with their frame count, mean and minimum;
-- a **Machine hostname or IP** box for the recordings' playback links (see
-  [Smart recording](#smart-recording)).
+- at the top, the stream's HLS URL as a browser reaches it
+  (`--public_hls_base` + the playlist name; hover to see the URL the
+  processor reads, e.g. `http://ingestor-cam1/cam1/index.m3u8`), and a
+  **Machine hostname or IP** box that sets the host of that URL and of the
+  recordings' playback links (see [Smart recording](#smart-recording)).
 
 Scores are pushed with Server-Sent Events as each inference batch finishes
 (8 frames on the GPU, every frame on the CPU), so the chart moves within
@@ -195,7 +198,7 @@ the host for other machines:
 - **Machine hostname or IP** box at the top of the page: a hostname or IP
   (`203.0.113.10`, `myvm.example.com`), optionally with a port
   (`myvm:8080`) or scheme (`https://cdn.example.com`), replaces the host of
-  every recording link. It is remembered in that browser, and the effective
+  every recording link and of the stream URL at the top of the page. It is remembered in that browser, and the effective
   URL is shown next to it.
 - Empty (the default): a `localhost` / `127.0.0.1` host is replaced with the
   host the page was opened from - right when the ingestor runs on the same

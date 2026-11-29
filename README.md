@@ -65,7 +65,8 @@ groups, Azure network security groups):
   incoming port.
 - Restrict the sources: the ingest port to the encoder's IP, and 8000 / 8080
   to the addresses you view from - the web UI has no login.
-- Recording *Play* links use the address you opened the UVQ chart with
+- The stream URL at the top of the chart page and the recording *Play*
+  links use the address you opened the UVQ chart with
   (the compose file's `--public_hls_base` says `localhost`, which the page
   replaces automatically). If the stream is reached under another name or
   IP, type it into the **Machine hostname or IP** box at the top of the
