@@ -28,8 +28,19 @@ docker compose up -d --build
 # HLS:        http://<host>:8080/cam1/index.m3u8
 ```
 
+On a host without an NVIDIA GPU (or without the NVIDIA Container Toolkit),
+add the CPU override - otherwise Docker refuses to start the processor with
+`could not select device driver "nvidia"`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build
+# or once per host:  echo COMPOSE_FILE=docker-compose.yml:docker-compose.cpu.yml > .env
+```
+
 [`docker-compose.yml`](docker-compose.yml) runs one ingestor and one
-processor (with the GPU when the host has one). The services only talk over
+processor on the GPU; [`docker-compose.cpu.yml`](docker-compose.cpu.yml)
+removes the GPU reservation and builds the much smaller CPU-only processor
+image (the processor then scores 1 frame/s on the CPU). The services only talk over
 HTTP (the processor reads the ingestor's playlist), so they can equally run
 on different hosts or clusters - e.g. ingestors at the edge publishing to a
 bucket, and processors on GPU nodes reading from it.

@@ -14,3 +14,6 @@ processor/uvq_trt/uvq/
 *.m4s
 live/
 *.jsonl
+
+# Per-host Compose settings (e.g. COMPOSE_FILE with docker-compose.cpu.yml)
+.env

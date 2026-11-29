@@ -1,0 +1,14 @@
+# Override for hosts without an NVIDIA GPU: drops the processor's GPU
+# reservation (Docker refuses to start a container whose GPU it can't provide)
+# and builds the much smaller CPU-only processor image.
+#   docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build
+# or, to make it the default on this host:  echo COMPOSE_FILE=docker-compose.yml:docker-compose.cpu.yml > .env
+services:
+  processor-cam1:
+    image: livepulse-processor:cpu
+    build:
+      context: ./processor
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+        WITH_TENSORRT: "0"
+    deploy: !reset {}

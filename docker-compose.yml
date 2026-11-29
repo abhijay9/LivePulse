@@ -34,8 +34,8 @@ services:
     depends_on:
       - ingestor-cam1
     restart: unless-stopped
-    # Use the GPU when the host has one (NVIDIA Container Toolkit); remove this
-    # block on CPU-only hosts.
+    # Use the GPU (needs an NVIDIA GPU and the NVIDIA Container Toolkit). On
+    # hosts without one, add -f docker-compose.cpu.yml, which drops this block.
     deploy:
       resources:
         reservations:
