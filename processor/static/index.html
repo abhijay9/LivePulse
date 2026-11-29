@@ -86,6 +86,8 @@
   th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
   th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
   th { color: var(--text-secondary); font-weight: 600; }
+  tfoot td { font-weight: 600; border-top: 1px solid var(--axis); border-bottom: 0; }
+  tfoot td#seg-avg { text-align: right; }  /* 2nd cell of its row (the label spans 2 columns) */
   .low { color: var(--critical); font-weight: 600; }
   /* recording markers: number links in their own row under the x axis, never over the data */
   .marks { position: absolute; left: 0; right: 0; top: 0; height: 0; pointer-events: none; }
@@ -200,8 +202,9 @@
     <div class="toolbar"><h2>Recent segments</h2></div>
     <div class="table-scroll">
       <table>
-        <thead><tr><th>Time</th><th>Segment</th><th>Frames</th><th>Mean</th><th>Min</th></tr></thead>
+        <thead><tr><th>Time</th><th>Segment</th><th>Duration (ms)</th><th>Frames</th><th>Mean</th><th>Min</th></tr></thead>
         <tbody id="rows"></tbody>
+        <tfoot><tr><td colspan="2" id="seg-avg-label">Average</td><td id="seg-avg">–</td><td colspan="3"></td></tr></tfoot>
       </table>
     </div>
   </section>
@@ -283,18 +286,27 @@ function renderText() {
 
   const rows = $("rows");
   rows.textContent = "";
-  for (const s of segments.slice(-15).reverse()) {
+  const recent = segments.slice(-15).reverse();
+  for (const s of recent) {
     const tr = document.createElement("tr");
-    const cells = [fmtTime(s.start), s.name + (s.discontinuity ? " (discontinuity)" : ""), s.frames, fmtScore(s.mean), fmtScore(s.min)];
+    const cells = [fmtTime(s.start), s.name + (s.discontinuity ? " (discontinuity)" : ""), fmtMs(segDuration(s)),
+                   s.frames, fmtScore(s.mean), fmtScore(s.min)];
     cells.forEach((v, i) => {
       const td = document.createElement("td");
       td.textContent = v;
-      if ((i === 3 && s.mean < low) || (i === 4 && s.min < low)) td.className = "low";
+      if ((i === 4 && s.mean < low) || (i === 5 && s.min < low)) td.className = "low";
       tr.appendChild(td);
     });
     rows.appendChild(tr);
   }
+  // average duration of the segments listed above
+  const avg = recent.length ? recent.reduce((a, s) => a + segDuration(s), 0) / recent.length : null;
+  $("seg-avg-label").textContent = recent.length ? `Average of ${recent.length} segment${recent.length === 1 ? "" : "s"}` : "Average";
+  $("seg-avg").textContent = avg == null ? "–" : fmtMs(avg);
 }
+// Segment duration in seconds: the playlist's EXTINF (sent by the processor), else end - start.
+const segDuration = (s) => s.duration ?? s.end - s.start;
+const fmtMs = (sec) => Math.round(sec * 1000).toLocaleString();
 const labelFor = (w) => (w >= 3600 ? `${w / 3600} h` : `${w / 60} min`);
 
 // ---------------------------------------------------------------- chart

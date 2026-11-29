@@ -121,7 +121,9 @@ playlist (a live segment is listed right after it ends).
   [custom range](#custom-time-ranges) of up to 30 days, a **Scale 1-5**
   (absolute, with the `--low_score` threshold line) or **Fit to data** (to
   see small changes) axis, and Follow live;
-- a table of recent segments with their frame count, mean and minimum;
+- a table of the 15 most recent segments with their duration (ms, from the
+  playlist's `EXTINF`), frame count, mean and minimum, and the average
+  duration of the segments listed;
 - at the top, the stream's HLS URL as a browser reaches it
   (`--public_hls_base` + the playlist name; hover to see the URL the
   processor reads, e.g. `http://ingestor-cam1/cam1/index.m3u8`), and a

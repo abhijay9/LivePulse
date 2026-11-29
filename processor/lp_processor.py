@@ -209,7 +209,8 @@ class Processor:
         mean = statistics.fmean(scores)
         latency = time.time() - seg.playlist_seen_at  # from appearing in the playlist to scored
         self.store.add_segment({"seq": seg.seq, "name": seg.name, "start": round(seg.start, 3),
-                                "end": round(seg.start + seg.duration, 3), "mean": round(mean, 4),
+                                "end": round(seg.start + seg.duration, 3), "duration": round(seg.duration, 3),
+                                "mean": round(mean, 4),
                                 "min": round(min(scores), 4), "frames": len(scores),
                                 "discontinuity": seg.discontinuity})
         self.write_record(self.record(seg, "ok", uvq1p5_score=mean, per_frame_scores=scores,
