@@ -5,6 +5,8 @@ Endpoints:
   GET /api/state        status + recent frames/segments (?window=seconds, default 600)
   GET /events           Server-Sent Events: every scored batch is pushed as soon as it exists
                         (?after=<frame id>&seg_after=<segment id>, or Last-Event-ID to resume)
+  GET /api/history      scores in [start, end] (epoch seconds, up to 31 days), at most ?points=
+                        points: frames, or buckets with mean/min/max/count (see score_history.py)
   GET /healthz          liveness
   GET /player?src=URL   video player for a smart recording (hls.js)
   POST /api/recording/config   {"enabled", "threshold", "wait", "duration"} -> smart recording settings
@@ -19,6 +21,8 @@ import sys
 import threading
 import time
 import urllib.parse
+
+from score_history import MAX_RANGE, query_rows
 
 log = logging.getLogger("processor")
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -78,7 +82,7 @@ class ScoreStore:
 HLSJS_CDN = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"
 
 
-def make_server(store, host, port, recorder=None):
+def make_server(store, host, port, recorder=None, history=None):
     with open(os.path.join(STATIC, "index.html"), "rb") as f:
         page = f.read()
     with open(os.path.join(STATIC, "player.html"), "rb") as f:
@@ -118,6 +122,8 @@ def make_server(store, host, port, recorder=None):
             elif url.path == "/api/state":
                 window = float(q.get("window", ["600"])[0])
                 self.send_body(json.dumps(store.snapshot(window)).encode(), "application/json")
+            elif url.path == "/api/history":
+                self.history(q)
             elif url.path == "/events":
                 self.events(q)
             else:
@@ -134,6 +140,26 @@ def make_server(store, host, port, recorder=None):
                 self.send_body(json.dumps(config).encode(), "application/json")
             except (ValueError, TypeError) as e:
                 self.send_body(json.dumps({"error": str(e)}).encode(), "application/json", 400)
+
+        def history(self, q):
+            try:
+                start, end = float(q["start"][0]), float(q["end"][0])
+                points = max(100, min(5000, int(q.get("points", ["1500"])[0])))
+                if not end > start:
+                    raise ValueError("end must be after start")
+                if end - start > MAX_RANGE:
+                    raise ValueError(f"the range can be at most {MAX_RANGE // 86400} days")
+            except (KeyError, ValueError) as e:
+                msg = f"missing parameter {e}" if isinstance(e, KeyError) else str(e)
+                self.send_body(json.dumps({"error": msg}).encode(), "application/json", 400)
+                return
+            if history is not None:
+                result = dict(history.query(start, end, points), source="database")
+            else:
+                with store.cond:
+                    rows = [(f[1], f[2]) for f in store.frames]
+                result = dict(query_rows(rows, start, end, points), source="memory")
+            self.send_body(json.dumps(result).encode(), "application/json")
 
         def events(self, q):
             last = self.headers.get("Last-Event-ID", "")
@@ -181,8 +207,8 @@ def make_server(store, host, port, recorder=None):
     return Server((host, port), Handler)
 
 
-def serve(store, host, port, recorder=None):
-    server = make_server(store, host, port, recorder)
+def serve(store, host, port, recorder=None, history=None):
+    server = make_server(store, host, port, recorder, history)
     threading.Thread(target=server.serve_forever, name="webui", daemon=True).start()
     log.info("Web UI on http://%s:%d/", "localhost" if host in ("0.0.0.0", "") else host, port)
     return server

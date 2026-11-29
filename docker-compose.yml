@@ -24,13 +24,13 @@ services:
     # use this host's name or IP instead of localhost to open them from other machines.
     command: >-
       --input_url http://ingestor-cam1/cam1/index.m3u8
-      --stream_id cam1 --output /data/cam1_scores.jsonl
+      --stream_id cam1 --output /data/cam1_scores.jsonl --history_db /data/cam1_history.db
       --public_hls_base http://localhost:8080/cam1/
     ports:
       - "8000:8000"
     volumes:
       - lp-engines:/var/cache/livepulse   # TensorRT engines, built once per GPU
-      - lp-data:/data                     # scores for the monitor
+      - lp-data:/data                     # scores for the monitor, score history for the UI
     depends_on:
       - ingestor-cam1
     restart: unless-stopped

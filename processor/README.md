@@ -117,7 +117,8 @@ playlist (a live segment is listed right after it ends).
   selected window, delay from a segment appearing in the playlist to its
   score, and segment counts (scored / skipped / errors / backlog);
 - a live line chart of every frame's score with a crosshair tooltip (time,
-  score, segment), a 1 min / 5 min / 15 min / 1 h window, a **Scale 1-5**
+  score, segment), a 1 min / 5 min / 15 min / 1 h window or a
+  [custom range](#custom-time-ranges) of up to 30 days, a **Scale 1-5**
   (absolute, with the `--low_score` threshold line) or **Fit to data** (to
   see small changes) axis, and Follow live;
 - a table of recent segments with their frame count, mean and minimum;
@@ -131,19 +132,50 @@ Scores are pushed with Server-Sent Events as each inference batch finishes
 (8 frames on the GPU, every frame on the CPU), so the chart moves within
 milliseconds of a score existing. The page has no external dependencies and
 follows the system light/dark theme. URL parameters set the initial view,
-e.g. `/?window=900&scale=fit` for a wall display.
+e.g. `/?window=900&scale=fit` or `/?duration_length=3d` for a wall display.
 
 | endpoint | |
 |---|---|
 | `GET /` | the page |
 | `GET /api/state?window=600` | status + recent frames `[id, time, score, segment seq]` and segment summaries (JSON) |
+| `GET /api/history?start=&end=&points=1500` | scores in [start, end] (epoch seconds, up to 31 days): frames, or buckets `[time, mean, min, max, frames]`, plus overall statistics |
 | `GET /events` | Server-Sent Events stream of new frames, segments and status (resumes with `Last-Event-ID`) |
 | `GET /healthz` | liveness |
 | `GET /player?src=<recording URL>` | recording player page |
 | `POST /api/recording/config` | `{"enabled", "threshold", "wait", "duration"}` -> smart-recording settings |
 
 The browser keeps up to an hour of frames; the processor keeps
-`--history_frames` (default 200,000) in memory.
+`--history_frames` (default 200,000) in memory, and with `--history_db`
+every frame for `--history_days` (30) on disk.
+
+### Custom time ranges
+
+**Custom…** next to the window buttons shows any stretch of the last 30
+days:
+
+- **Duration length** (`duration_length`): a number with `s`, `m`, `h` or
+  `d` - `3600s`, `60m`, `1h`, `3d` - from 10 s up to 30 days.
+- **Duration end** (`duration_end`): a date and time in the browser's time
+  zone; empty (or **Now**) = now, and the chart then keeps updating.
+- The chart shows `[duration_end − duration_length, duration_end]`, and the
+  window tile its mean, minimum and frame count. Smart-recording drops in
+  the range are marked as usual.
+- Short ranges show every frame. Longer ones show at most about one point
+  per pixel: each the mean score of a bucket of frames (e.g. 4 min for 3
+  days, 38 min for 30 days), with a shaded band from the bucket's minimum to
+  its maximum, so short drops stay visible.
+- In the URL: `/?duration_length=3d&duration_end=2026-11-29T12:00` (or an
+  epoch time).
+
+The scores come from the processor's **score history**: with
+`--history_db FILE` (the compose file uses `/data/cam1_history.db` on the
+`lp-data` volume) every frame's score is stored in a SQLite file, with
+per-minute summaries so a 30-day range loads in well under a second, and
+anything older than `--history_days` is deleted. It survives processor
+restarts; on first start it imports the existing `--output` file
+(`scores.jsonl`). 30 days at 1 frame/s (CPU) took 79 MB in a test; at
+5 frames/s (GPU) expect about five times that, roughly 400 MB per stream. Without `--history_db`, custom
+ranges only see the frames held in memory.
 
 ## Smart recording
 
@@ -249,6 +281,8 @@ inside segments, which are included whole) and [t0 − 20 s, t0 + 10 s]
 | `--low_score X` | `3.0` | threshold line in the UI |
 | `--output FILE` | none | JSON-lines per segment, for the monitor |
 | `--history_frames N` | `200000` | frames kept in memory for the UI |
+| `--history_db FILE` | none | SQLite file keeping every frame's score for custom time ranges, e.g. `/data/cam1_history.db` |
+| `--history_days D` | `30` | days of scores kept in `--history_db` (`0` = keep everything) |
 | `--max_segments N` | `0` | stop after N scored segments (testing) |
 | `--exit_on_endlist` | off | score an ended playlist from the start and exit, instead of waiting for the stream to restart |
 | `--rec_threshold T` | `10` | smart recording: trigger when a window's mean score is T % below the baseline (also set in the UI) |

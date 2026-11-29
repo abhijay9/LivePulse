@@ -33,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from hls_reader import HlsReader  # noqa: E402
 from scorer import Scorer  # noqa: E402
+from score_history import ScoreHistory  # noqa: E402
 from smart_recording import SmartRecorder  # noqa: E402
 from webui import ScoreStore, serve  # noqa: E402
 
@@ -107,6 +108,11 @@ def parse_args(argv=None):
     out.add_argument("--low_score", type=float, default=3.0, help="Threshold line drawn in the UI (default 3.0)")
     out.add_argument("--output", default="", help="Append one JSON line per scored segment (monitor input)")
     out.add_argument("--history_frames", type=int, default=200_000, help="Frame scores kept in memory for the UI")
+    out.add_argument("--history_db", default="",
+                     help="SQLite file keeping every frame's score for the UI's custom time ranges, e.g. "
+                          "/data/cam1_history.db (default: none - custom ranges only see the frames in memory)")
+    out.add_argument("--history_days", type=float, default=30.0,
+                     help="Days of scores kept in --history_db (default 30; 0 = keep everything)")
     parser.add_argument("--ffmpeg_path", default="ffmpeg")
     parser.add_argument("--log_level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = parser.parse_args(argv)
@@ -126,11 +132,12 @@ def iso(t):
 
 
 class Processor:
-    def __init__(self, args, scorer, store, recorder=None):
+    def __init__(self, args, scorer, store, recorder=None, history=None):
         self.args = args
         self.scorer = scorer
         self.store = store
         self.recorder = recorder
+        self.history = history
         self.reader = HlsReader(args.input_url, live_edge_segments=args.live_edge_segments,
                                 exit_on_endlist=args.exit_on_endlist,
                                 on_state=lambda state: self.publish_status(stream_state=state))
@@ -173,6 +180,11 @@ class Processor:
                 self.store.add_frames(t, batch, seg.seq)  # live: pushed to the UI right away
                 if self.recorder:
                     self.recorder.on_frames(t, batch)
+                if self.history:
+                    try:
+                        self.history.add(t, batch, seg.seq)
+                    except Exception as e:  # e.g. a full disk: keep scoring
+                        log.warning("Score history: can't store frames: %s", e)
                 times += t
                 scores += batch.tolist()
             if self.recorder:
@@ -251,14 +263,22 @@ def main(argv=None):
     recorder = SmartRecorder(args.ingestor_api_url, args.public_hls_base, store, enabled=not args.no_recording,
                              threshold=args.rec_threshold, wait=args.rec_wait, duration=args.rec_duration,
                              baseline_seconds=args.rec_baseline, window_seconds=args.rec_window)
+    history = None
+    if args.history_db:
+        history = ScoreHistory(args.history_db, args.history_days)
+        if args.output:  # older scores, e.g. from before the database existed
+            threading.Thread(target=history.import_jsonl, args=(args.output,), name="history-import",
+                             daemon=True).start()
+    store.update_status(history={"database": bool(history), "days": args.history_days if history else None,
+                                 "memory_frames": args.history_frames})
     if args.http_port:
-        serve(store, args.http_host, args.http_port, recorder)
+        serve(store, args.http_host, args.http_port, recorder, history)
     scorer = Scorer(args.device, args.onnx, args.engine, args.engine_cache_dir, args.fps, args.threads,
                     args.batch_size, args.transpose, args.ffmpeg_path, args.max_batch)
     store.update_status(phase=None)
     if args.output:
         os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-    processor = Processor(args, scorer, store, recorder)
+    processor = Processor(args, scorer, store, recorder, history)
     log.info("Smart recording via %s, links under %s", args.ingestor_api_url, args.public_hls_base)
     log.info("Input: %s (stream '%s')", args.input_url, args.stream_id)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))

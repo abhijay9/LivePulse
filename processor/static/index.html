@@ -104,6 +104,13 @@
   .rec-msg.err { color: var(--critical); }
   .explain { color: var(--text-secondary); font-size: 13px; margin: 0 0 10px; }
   td a { color: var(--series-1); }
+  .custom-range { margin: 0 0 10px; }
+  .custom-range input[type=text], .custom-range input[type=datetime-local] {
+    font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--page); color: var(--text-primary); }
+  .custom-range input[type=text] { width: 9em; }
+  .custom-range input[aria-invalid="true"] { border-color: var(--critical); }
+  .seg button:disabled { opacity: 0.45; cursor: default; }
   .hostbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: -6px 0 16px; font-size: 13px; }
   .hostbar label { color: var(--text-secondary); }
   .hostbar input { font: inherit; width: 16em; max-width: 100%; padding: 5px 8px; border-radius: 8px;
@@ -142,12 +149,23 @@
       <div class="seg" role="group" aria-label="Time window" id="windows">
         <button data-w="60">1 min</button><button data-w="300" aria-pressed="true">5 min</button>
         <button data-w="900">15 min</button><button data-w="3600">1 h</button>
+        <button data-w="custom" id="custom-btn" aria-expanded="false" aria-controls="custom">Custom…</button>
       </div>
       <div class="seg" role="group" aria-label="Score axis" id="scales">
         <button data-s="full" aria-pressed="true">Scale 1–5</button><button data-s="fit">Fit to data</button>
       </div>
       <div class="seg"><button id="follow" aria-pressed="true">Follow live</button></div>
     </div>
+    <form class="rec-form custom-range" id="custom" hidden>
+      <label>Duration length (up to 30d)
+        <input type="text" id="duration-length" placeholder="e.g. 3600s, 60m, 1h, 3d" spellcheck="false"
+               autocomplete="off" required aria-describedby="custom-msg"></label>
+      <label>Duration end (empty = now, live)
+        <input type="datetime-local" id="duration-end" step="1" aria-describedby="custom-msg"></label>
+      <button type="button" id="duration-now">Now</button>
+      <button type="submit">Show</button>
+      <span class="rec-msg" id="custom-msg" aria-live="polite"></span>
+    </form>
     <div class="chart-box" id="box">
       <canvas id="chart" role="img" aria-label="Line chart of UVQ score per frame over time"></canvas>
       <div class="marks" id="marks"></div>
@@ -196,11 +214,20 @@ const frames = [];                  // {id, t, s, seq}
 const segments = [];                // summaries from the server
 let status = {};
 let windowSec = 300, follow = true, viewEnd = null, scaleMode = "full";
+// Custom range [end - length, end] (end null = now, live), drawn from the processor's history
+let custom = null;                  // {length, end}
+let hist = null;                    // last /api/history answer, with .series
+let histSeq = 0, histLoading = false, histError = null, histTimer = null;
+const MAX_CUSTOM = 30 * 86400, MIN_CUSTOM = 10;
 let lastFrameId = 0, lastSegId = 0, lastUpdate = 0;
 const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
 const fmtTime = (t) => new Date(t * 1000).toLocaleTimeString([], {hour12: false});
+const fmtDateTime = (t) => new Date(t * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit",
+                                                                 minute: "2-digit", second: "2-digit", hour12: false});
+const fmtLength = (sec) => (sec % 86400 === 0 ? `${sec / 86400} d` : sec % 3600 === 0 ? `${sec / 3600} h`
+                            : sec % 60 === 0 ? `${sec / 60} min` : `${sec} s`);
 const fmtScore = (s) => (s == null ? "–" : s.toFixed(2));
 
 function addFrames(list) {
@@ -230,18 +257,28 @@ function renderText() {
   const seg = segments[segments.length - 1];
   $("t-seg").textContent = fmtScore(seg?.mean);
   $("t-seg-name").textContent = seg ? `${seg.name} · ${seg.frames} frames` : " ";
-  const end = last ? last.t : 0, inWin = frames.filter((f) => f.t >= end - windowSec);
-  const mean = inWin.length ? inWin.reduce((a, f) => a + f.s, 0) / inWin.length : null;
-  const min = inWin.length ? Math.min(...inWin.map((f) => f.s)) : null;
-  $("t-win-label").textContent = `Mean, last ${labelFor(windowSec)}`;
+  let mean = null, min = null, count = 0;
+  if (custom) {
+    const st = hist?.stats || {};
+    mean = st.mean ?? null; min = st.min ?? null; count = st.n || 0;
+    $("t-win-label").textContent = custom.end == null ? `Mean, last ${fmtLength(custom.length)}` : "Mean, custom range";
+  } else {
+    const end = last ? last.t : 0, inWin = frames.filter((f) => f.t >= end - windowSec);
+    mean = inWin.length ? inWin.reduce((a, f) => a + f.s, 0) / inWin.length : null;
+    min = inWin.length ? Math.min(...inWin.map((f) => f.s)) : null;
+    count = inWin.length;
+    $("t-win-label").textContent = `Mean, last ${labelFor(windowSec)}`;
+  }
   $("t-win").textContent = fmtScore(mean);
-  $("t-win-min").textContent = min == null ? " " : `min ${fmtScore(min)} · ${inWin.length} frames`;
+  $("t-win-min").textContent = min == null ? " " : `min ${fmtScore(min)} · ${count.toLocaleString()} frames`;
   $("t-lat").textContent = status.last_latency == null ? "–" : `${status.last_latency.toFixed(1)} s`;
   $("t-lat-sub").textContent = status.last_scoring_seconds == null ? " " : `from playlist to score · scoring ${status.last_scoring_seconds.toFixed(2)} s`;
   const c = status.counts || {};
   $("t-count").textContent = c.ok ?? "–";
   $("t-count-sub").textContent = `${c.skipped || 0} skipped · ${c.error || 0} errors · backlog ${status.backlog ?? 0}`;
-  $("note").textContent = `UVQ scores range from 1 (bad) to 5 (excellent). The red line marks the low-quality threshold (${low}); dashed lines mark smart-recording triggers.`;
+  const agg = custom && hist && hist.bucket > 0
+    ? ` Each point is the mean score of ${fmtLength(Math.round(hist.bucket))} of frames; the shaded band shows their minimum to maximum.` : "";
+  $("note").textContent = `UVQ scores range from 1 (bad) to 5 (excellent). The red line marks the low-quality threshold (${low}); dashed lines mark smart-recording triggers.${agg}`;
   renderRecordings();
 
   const rows = $("rows");
@@ -268,9 +305,17 @@ let geom = null, hoverX = null, drawQueued = false;
 
 function queueDraw() { if (!drawQueued) { drawQueued = true; requestAnimationFrame(draw); } }
 
-function niceStep(span) {
-  const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
-  return steps.find((s) => span / s <= 8) || 3600;
+function niceStep(span, maxTicks = 8) {
+  const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200,
+                 86400, 172800, 345600, 604800];
+  return steps.find((s) => span / s <= maxTicks) || 604800;
+}
+function fmtTick(t, step, span) {
+  const d = new Date(t * 1000);
+  if (step >= 86400) return d.toLocaleDateString([], {month: "short", day: "numeric"});
+  const hm = d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false});
+  if (span > 86400) return `${d.toLocaleDateString([], {month: "short", day: "numeric"})} ${hm}`;
+  return step >= 60 && span > 3600 ? hm : fmtTime(t);
 }
 
 function draw() {
@@ -281,17 +326,24 @@ function draw() {
   }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  const latest = frames.length ? frames[frames.length - 1].t : Date.now() / 1000;
-  const x1 = follow || viewEnd == null ? latest : viewEnd, x0 = x1 - windowSec;
+  let x0, x1, source = frames;
+  if (custom) {
+    ({x0, x1} = customRange());
+    source = hist?.series || [];
+  } else {
+    const latest = frames.length ? frames[frames.length - 1].t : Date.now() / 1000;
+    x1 = follow || viewEnd == null ? latest : viewEnd; x0 = x1 - windowSec;
+  }
+  const bucket = custom && hist ? hist.bucket : 0;
   const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
   const X = (t) => pad.l + ((t - x0) / (x1 - x0)) * pw;
   // y: UVQ's full 1..5 range, or fitted to the visible scores to show small changes
-  const visible = [];
-  for (const f of frames) if (f.t >= x0 - 2 && f.t <= x1 + 2) visible.push(f);
+  const visible = [], margin = Math.max(2, bucket);
+  for (const f of source) if (f.t >= x0 - margin && f.t <= x1 + margin) visible.push(f);
   let y0 = 1, y1 = 5, ystep = 1;
   if (scaleMode === "fit" && visible.length) {
     let lo = Infinity, hi = -Infinity;
-    for (const f of visible) { if (f.s < lo) lo = f.s; if (f.s > hi) hi = f.s; }
+    for (const f of visible) { const a = f.lo ?? f.s, b = f.hi ?? f.s; if (a < lo) lo = a; if (b > hi) hi = b; }
     const span = Math.max(hi - lo, 0.05);
     ystep = [0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.5, 1].find((s) => span / s <= 6) || 1;
     y0 = Math.max(1, Math.floor((lo - span * 0.1) / ystep) * ystep);
@@ -299,7 +351,7 @@ function draw() {
     if (y1 - y0 < ystep) y1 = y0 + ystep;
   }
   const Y = (s) => pad.t + (1 - (s - y0) / (y1 - y0)) * ph;
-  geom = {x0, x1, X, Y, pw, ph, w, h};
+  geom = {x0, x1, X, Y, pw, ph, w, h, bucket};
   const ink = css("--text-muted"), grid = css("--grid"), axis = css("--axis");
   ctx.font = "12px system-ui, -apple-system, 'Segoe UI', sans-serif";
 
@@ -313,12 +365,14 @@ function draw() {
     ctx.fillText(s.toFixed(decimals), pad.l - 8, y);
   }
   // x ticks
-  const step = niceStep(windowSec);
+  const span = x1 - x0, labelW = span > 86400 ? 96 : 70;
+  const step = niceStep(span, Math.max(2, Math.min(8, Math.floor(pw / labelW))));
+  const tz = new Date((x0 + x1) * 500).getTimezoneOffset() * 60;  // ticks on whole local hours/days
   ctx.textAlign = "center"; ctx.textBaseline = "top";
-  for (let t = Math.ceil(x0 / step) * step; t <= x1; t += step) {
+  for (let t = Math.ceil((x0 - tz) / step) * step + tz; t <= x1; t += step) {
     const x = Math.round(X(t)) + 0.5;
     ctx.strokeStyle = axis; ctx.beginPath(); ctx.moveTo(x, pad.t + ph); ctx.lineTo(x, pad.t + ph + 4); ctx.stroke();
-    ctx.fillText(fmtTime(t), x, pad.t + ph + TICK_ROW);
+    ctx.fillText(fmtTick(t, step, span), x, pad.t + ph + TICK_ROW);
   }
   // threshold (reference line + label: never color alone)
   const low = status.low_score ?? 3;
@@ -332,10 +386,25 @@ function draw() {
     ctx.fillText(`low-quality threshold ${low} is ${low < y0 ? "below" : "above"} this range`, pad.l + 6, pad.t + ph - 4);
   }
 
-  // series: 2px line, broken at gaps (skipped segments, reconnects)
-  const gap = Math.max(3, 3 / (status.fps || 1));
+  // series: 2px line, broken at gaps (skipped segments, reconnects, no data)
+  const gap = bucket > 0 ? bucket * 2.5 : Math.max(3, 3 / (status.fps || 1));
+  const clampY = (s) => Y(Math.max(y0, Math.min(y1, s)));
   ctx.save();
   ctx.beginPath(); ctx.rect(pad.l, pad.t - 2, pw, ph + 4); ctx.clip();
+  if (bucket > 0) {  // aggregated: shaded min..max band behind the mean line
+    ctx.fillStyle = css("--series-1"); ctx.globalAlpha = 0.18;
+    let run = [];
+    const flush = () => {
+      if (!run.length) return;
+      ctx.beginPath();
+      run.forEach((f, i) => (i ? ctx.lineTo(X(f.t), clampY(f.hi)) : ctx.moveTo(X(f.t), clampY(f.hi))));
+      for (let i = run.length - 1; i >= 0; i--) ctx.lineTo(X(run[i].t), clampY(run[i].lo));
+      ctx.closePath(); ctx.fill(); run = [];
+    };
+    for (const f of visible) { if (run.length && f.t - run[run.length - 1].t > gap) flush(); run.push(f); }
+    flush();
+    ctx.globalAlpha = 1;
+  }
   ctx.strokeStyle = css("--series-1"); ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.lineCap = "round";
   ctx.beginPath();
   let prev = null;
@@ -354,7 +423,12 @@ function draw() {
 
   drawRecordingMarks(x0, x1, X, ph);
 
-  if (!frames.length) {
+  if (custom && !visible.length) {
+    ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    let text = histError ? `Couldn't load the scores: ${histError}` : histLoading || !hist ? "Loading…" : "No scores in this range.";
+    if (hist && !histLoading && !histError && hist.oldest) text += ` Scores are stored from ${fmtDateTime(hist.oldest)}.`;
+    ctx.fillText(text, pad.l + pw / 2, pad.t + ph / 2);
+  } else if (!custom && !frames.length) {
     ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.textBaseline = "middle";
     const waiting = {ended: "The stream has ended – waiting for it to start again…",
                      waiting: "Waiting for the stream to start…"}[status.stream_state];
@@ -537,13 +611,22 @@ function drawHover(visible) {
   ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, pad.t); ctx.lineTo(Math.round(x) + 0.5, pad.t + geom.ph); ctx.stroke();
   ctx.fillStyle = css("--surface-1"); ctx.beginPath(); ctx.arc(x, y, 6, 0, 2 * Math.PI); ctx.fill();
   ctx.fillStyle = css("--series-1"); ctx.beginPath(); ctx.arc(x, y, 4, 0, 2 * Math.PI); ctx.fill();
-  const seg = segments.find((s) => s.seq === best.seq);
   tip.innerHTML = "";
-  const b = document.createElement("b"); b.textContent = `UVQ ${best.s.toFixed(3)}`;
-  const line1 = document.createElement("div"); line1.className = "muted"; line1.textContent = fmtTime(best.t);
-  const line2 = document.createElement("div"); line2.className = "muted";
-  line2.textContent = seg ? `${seg.name} · segment mean ${seg.mean.toFixed(3)}` : `segment #${best.seq}`;
-  tip.append(b, line1, line2);
+  const b = document.createElement("b"), line1 = document.createElement("div"), line2 = document.createElement("div");
+  line1.className = "muted"; line2.className = "muted";
+  const long = geom.x1 - geom.x0 > 86400;
+  if (geom.bucket > 0) {
+    b.textContent = `UVQ mean ${best.s.toFixed(3)}`;
+    line1.textContent = `${fmtDateTime(best.t - geom.bucket / 2)} – ${fmtTime(best.t + geom.bucket / 2)}`;
+    line2.textContent = `min ${best.lo.toFixed(3)} · max ${best.hi.toFixed(3)} · ${best.n.toLocaleString()} frames`;
+  } else {
+    const seg = best.seq == null ? null : segments.find((s) => s.seq === best.seq);
+    b.textContent = `UVQ ${best.s.toFixed(3)}`;
+    line1.textContent = long || custom ? fmtDateTime(best.t) : fmtTime(best.t);
+    line2.textContent = seg ? `${seg.name} · segment mean ${seg.mean.toFixed(3)}` : best.seq == null ? "" : `segment #${best.seq}`;
+  }
+  tip.append(b, line1);
+  if (line2.textContent) tip.append(line2);
   tip.hidden = false;
   const tw = tip.offsetWidth, left = x + 14 + tw > geom.w ? x - 14 - tw : x + 14;
   tip.style.left = `${left}px`; tip.style.top = `${Math.max(0, y - 30)}px`;
@@ -556,10 +639,95 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", queueDraw)
 
 $("windows").addEventListener("click", (e) => {
   const btn = e.target.closest("button"); if (!btn) return;
+  if (btn.dataset.w === "custom") {  // open the form; the chart changes on Show
+    const open = $("custom").hidden;
+    $("custom").hidden = !open; btn.setAttribute("aria-expanded", String(open));
+    if (open) {
+      if (!$("duration-length").value) $("duration-length").value = fmtLength(windowSec).replace(" min", "m").replace(" ", "");
+      $("duration-length").focus();
+    }
+    return;
+  }
+  leaveCustom();
+  $("custom").hidden = true; $("custom-btn").setAttribute("aria-expanded", "false");
   windowSec = Number(btn.dataset.w);
   for (const b of $("windows").children) b.setAttribute("aria-pressed", String(b === btn));
   renderText(); queueDraw();
 });
+
+// ---------------------------------------------------------------- custom range
+function parseLength(text) {  // "3600s", "60m", "1h", "3d", "90" (seconds) -> seconds, or null
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$/i.exec(text);
+  return m ? Math.round(parseFloat(m[1]) * {"": 1, s: 1, m: 60, h: 3600, d: 86400}[m[2].toLowerCase()]) : null;
+}
+function parseEnd(value) {  // datetime-local value (this browser's time zone) -> epoch seconds; "" -> null (now)
+  if (!value) return null;
+  const t = new Date(value).getTime() / 1000;
+  return Number.isFinite(t) ? t : NaN;
+}
+function toLocalInput(t) {  // epoch seconds -> datetime-local value
+  const d = new Date(t * 1000), p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function customRange() {
+  const x1 = custom.end ?? (frames.length ? frames[frames.length - 1].t : Date.now() / 1000);
+  return {x0: x1 - custom.length, x1};
+}
+function leaveCustom() {
+  custom = null; hist = null; histError = null; histSeq++;
+  clearTimeout(histTimer);
+  $("follow").disabled = false; $("follow").title = "";
+}
+async function fetchHistory() {
+  clearTimeout(histTimer);
+  if (!custom) return;
+  const {x0, x1} = customRange(), my = ++histSeq;
+  const points = Math.max(200, Math.min(3000, Math.round(box.clientWidth)));
+  histLoading = true; queueDraw();
+  try {
+    const resp = await fetch(`api/history?start=${x0.toFixed(3)}&end=${x1.toFixed(3)}&points=${points}`, {cache: "no-store"});
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || resp.statusText);
+    if (my !== histSeq) return;
+    data.series = data.points.map(([t, s, lo, hi, n]) => ({t, s, lo, hi, n}));
+    hist = data; histError = null;
+    const msg = $("custom-msg"); msg.className = "rec-msg";
+    if (data.source === "memory")
+      msg.textContent = `No history database (--history_db): only the last ${(status.history?.memory_frames || 0).toLocaleString()} frames in memory are available.`;
+    else if (data.oldest && data.oldest > x0 + 1)
+      msg.textContent = `Scores are stored from ${fmtDateTime(data.oldest)}.`;
+    else msg.textContent = "";
+  } catch (err) {
+    if (my !== histSeq) return;
+    histError = err.message;
+  }
+  histLoading = false;
+  renderText(); queueDraw();
+  if (custom && custom.end == null)  // live: refresh as new scores arrive
+    histTimer = setTimeout(fetchHistory, 1000 * Math.max(5, Math.min(60, hist?.bucket || 0)));
+}
+function showCustom(length, end) {
+  custom = {length, end};
+  for (const b of $("windows").children) b.setAttribute("aria-pressed", String(b.dataset.w === "custom"));
+  $("follow").disabled = true; $("follow").title = "Custom range: set the end to Now to follow live";
+  hist = null; histError = null;
+  renderText(); fetchHistory();
+}
+$("custom").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const msg = $("custom-msg"), len = parseLength($("duration-length").value), end = parseEnd($("duration-end").value);
+  let error = "";
+  if (len == null) error = "Length: a number with s, m, h or d, e.g. 3600s, 60m, 1h, 3d.";
+  else if (len < MIN_CUSTOM || len > MAX_CUSTOM) error = `Length: between ${MIN_CUSTOM} s and 30 days.`;
+  else if (Number.isNaN(end)) error = "End: not a valid date and time.";
+  else if (end != null && end > Date.now() / 1000 + 60) error = "End: can't be in the future (leave it empty for now).";
+  $("duration-length").setAttribute("aria-invalid", String(error.startsWith("Length")));
+  $("duration-end").setAttribute("aria-invalid", String(error.startsWith("End")));
+  if (error) { msg.className = "rec-msg err"; msg.textContent = error; return; }
+  msg.className = "rec-msg"; msg.textContent = "";
+  showCustom(len, end);
+});
+$("duration-now").addEventListener("click", () => { $("duration-end").value = ""; $("duration-end").focus(); });
 $("scales").addEventListener("click", (e) => {
   const btn = e.target.closest("button"); if (!btn) return;
   scaleMode = btn.dataset.s;
@@ -567,18 +735,26 @@ $("scales").addEventListener("click", (e) => {
   queueDraw();
 });
 $("follow").addEventListener("click", () => {
+  if (custom) return;
   follow = !follow;
   viewEnd = frames.length ? frames[frames.length - 1].t : null;
   $("follow").setAttribute("aria-pressed", String(follow));
   queueDraw();
 });
 
-// Initial view from the URL, e.g. /?window=900&scale=fit (handy for wall displays)
+// Initial view from the URL, e.g. /?window=900&scale=fit or /?duration_length=3d&duration_end=2026-11-29T12:00
+// (handy for wall displays)
 (() => {
   const q = new URLSearchParams(location.search);
-  const w = q.get("window"), s = q.get("scale");
+  const w = q.get("window"), s = q.get("scale"), len = q.get("duration_length"), end = q.get("duration_end");
   if (w) { const b = [...$("windows").children].find((x) => x.dataset.w === w); if (b) b.click(); }
   if (s) { const b = [...$("scales").children].find((x) => x.dataset.s === s); if (b) b.click(); }
+  if (len) {
+    $("duration-length").value = len;
+    if (end) $("duration-end").value = /^\d+(\.\d+)?$/.test(end) ? toLocalInput(Number(end)) : end;
+    $("custom").hidden = false; $("custom-btn").setAttribute("aria-expanded", "true");
+    $("custom").requestSubmit();
+  }
 })();
 
 // ---------------------------------------------------------------- data feed
