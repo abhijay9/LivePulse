@@ -1,0 +1,13 @@
+# Override for NVIDIA GPUs older than the RTX 20 series (e.g. GTX 10 series, P40,
+# P100): TensorRT 10 can't use them, so the processor image is built without it
+# and with the CUDA 12.6 build of PyTorch (the 12.8 build lacks their kernels).
+# Scoring runs on PyTorch CUDA.
+#   docker compose -f docker-compose.yml -f docker-compose.older-gpu.yml up -d --build
+services:
+  processor-cam1:
+    image: livepulse-processor:older-gpu
+    build:
+      context: ./processor
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cu126
+        WITH_TENSORRT: "0"

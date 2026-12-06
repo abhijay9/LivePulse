@@ -22,9 +22,9 @@ visible and TensorRT installed - and otherwise falls back to the CPU:
 
 | | GPU | CPU |
 |---|---|---|
-| runtime | TensorRT (FP32 engine) | ONNX Runtime |
+| runtime | TensorRT (FP32 engine), or PyTorch CUDA where TensorRT can't run | ONNX Runtime |
 | default `--fps` | **5** | **1** |
-| default batch | 8 frames | 1 frame |
+| default batch | 8 frames (PyTorch CUDA: 4) | 1 frame |
 | measured, 6 s 1440p segment | 31 frames in ~1.7 s (RTX 4060) | 6-8 frames in ~2.5 s (Ryzen 7 7700) |
 
 - In Docker the GPU is only visible with `--gpus all` (or a Compose
@@ -59,6 +59,14 @@ on Linux, or Docker Desktop with WSL 2 on Windows (where the Linux container
 uses the Windows driver through WSL 2's GPU support). Anything else - no
 GPU, a non-NVIDIA GPU, a missing `--gpus all` - scores on the CPU. ARM hosts
 need the image rebuilt for ARM.
+
+**Supported GPUs.**
+
+| GPUs | Backend | Compose |
+|---|---|---|
+| RTX 20 series and newer (RTX 20-50, GTX 16, T4, A10, L4, A100, H100) | TensorRT | `docker-compose.yml` |
+| Older than the RTX 20 series: GTX 10 series, P40, P100 (tested on GTX 1080 Ti) | PyTorch CUDA | `+ docker-compose.older-gpu.yml` |
+| Older than the RTX 20 series: GTX 900, Titan V, V100 | PyTorch CUDA (untested) | `+ docker-compose.older-gpu.yml` |
 
 **What `--fps` means.** UVQ samples `--fps` frames **per second of video**
 (with FFmpeg's `fps` filter), so `--fps 5` is every 5th frame of a 25 fps
@@ -269,6 +277,7 @@ inside segments, which are included whole) and [t0 − 20 s, t0 + 10 s]
 | `--input_url URL` | (required) | HLS variant playlist (a master playlist works too) |
 | `--stream_id NAME` | from the URL (`.../cam1/index.m3u8` -> `cam1`) | name in the UI and output |
 | `--device auto\|gpu\|cpu` | `auto` | GPU when usable (falls back to the CPU if the GPU fails at startup), else CPU; `gpu` exits if the GPU can't be used |
+| `--gpu_backend auto\|tensorrt\|torch` | `auto` | on the GPU: TensorRT, falling back to PyTorch CUDA where TensorRT is missing or can't use the GPU (GPUs older than the RTX 20 series); `tensorrt` / `torch` use only that one |
 | `--fps N` | 5 GPU / 1 CPU | frames sampled per second of video |
 | `--max_batch N` | `8` | largest batch the TensorRT engine is built for; lower it for GPUs with little memory |
 | `--batch_size N` | `--max_batch` GPU / 1 CPU | frames per inference call |

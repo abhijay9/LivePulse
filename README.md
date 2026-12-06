@@ -37,6 +37,9 @@ docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build
 # or once per host:  echo COMPOSE_FILE=docker-compose.yml:docker-compose.cpu.yml > .env
 ```
 
+GPUs older than the RTX 20 series (e.g. GTX 10 series): use `-f docker-compose.yml -f docker-compose.older-gpu.yml`
+([supported GPUs](processor/README.md#gpu-or-cpu)).
+
 [`docker-compose.yml`](docker-compose.yml) runs one ingestor and one
 processor on the GPU; [`docker-compose.cpu.yml`](docker-compose.cpu.yml)
 removes the GPU reservation and builds the much smaller CPU-only processor

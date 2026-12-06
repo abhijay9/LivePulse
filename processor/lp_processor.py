@@ -56,7 +56,9 @@ def parse_args(argv=None):
     parser.add_argument("--stream_id", default=None, help="Stream name in the UI and output (default: from the URL)")
     dev = parser.add_argument_group("scoring")
     dev.add_argument("--device", choices=["auto", "gpu", "cpu"], default="auto",
-                     help="auto = GPU (TensorRT) when available, else CPU (ONNX Runtime)")
+                     help="auto = GPU when available, else CPU (ONNX Runtime)")
+    dev.add_argument("--gpu_backend", choices=["auto", "tensorrt", "torch"], default="auto",
+                     help="auto = TensorRT, or PyTorch CUDA where TensorRT can't run (GPUs older than the RTX 20 series)")
     dev.add_argument("--fps", type=int, default=None,
                      help="Frames UVQ samples per second of video (default 5 on GPU, 1 on CPU); "
                           "e.g. 5 = every 5th frame of a 25 fps stream")
@@ -275,7 +277,7 @@ def main(argv=None):
     if args.http_port:
         serve(store, args.http_host, args.http_port, recorder, history)
     scorer = Scorer(args.device, args.onnx, args.engine, args.engine_cache_dir, args.fps, args.threads,
-                    args.batch_size, args.transpose, args.ffmpeg_path, args.max_batch)
+                    args.batch_size, args.transpose, args.ffmpeg_path, args.max_batch, args.gpu_backend)
     store.update_status(phase=None)
     if args.output:
         os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)

@@ -262,6 +262,26 @@ class ORTEngine:
 
 
 # ---------------------------------------------------------------------------
+# PyTorch on CUDA: for GPUs TensorRT 10 can't use (older than the RTX 20 series).
+# Needs a PyTorch build that still has kernels for the GPU (cu126 for GTX 10 series).
+# ---------------------------------------------------------------------------
+class TorchEngine:
+    """Runs UVQ1p5Fused (FP32) with PyTorch on a CUDA GPU."""
+
+    # 4 frames are as fast as 8 on a GTX 1080 Ti and need half the memory (~3.3 vs ~6.8 GiB).
+    default_batch_size = 4
+
+    def __init__(self, uvq_dir=DEFAULT_UVQ_DIR, device="cuda"):
+        self.device = torch.device(device)
+        self.model = build_fused_model(uvq_dir).to(self.device)
+
+    def __call__(self, frames):
+        """frames: (N, 1080, 1920, 3) uint8 tensor (any device) -> (N, 1) float32 on GPU."""
+        with torch.inference_mode():
+            return self.model(frames.to(self.device, non_blocking=True))
+
+
+# ---------------------------------------------------------------------------
 # TensorRT runtime (TensorRT >= 8.6 tensor-address API, incl. TensorRT 10).
 # ---------------------------------------------------------------------------
 class TRTEngine:
