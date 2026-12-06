@@ -5,13 +5,7 @@ Google's [UVQ 1.5](https://github.com/google/uvq) no-reference model, and
 track, alert on and export the results. Each part runs as an independent
 microservice in its own container.
 
-```
- live stream ──> ingestor (FFmpeg + Nginx) ──> HLS, fMP4 segments (bucket or Nginx)
-                                                   │
-                       processor (UVQ on GPU/CPU) <┘ ──> real-time web UI (per-frame chart)
-                                   │
-                                   └──> scores.jsonl ──> monitor ──> alerts, Prometheus/Grafana, Datadog
-```
+![LivePulse system diagram](docs/livepulse-architecture.svg)
 
 | folder | | status |
 |---|---|---|
